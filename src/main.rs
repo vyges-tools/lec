@@ -47,6 +47,8 @@ usage:
                           [--write-map MAP.json] [-o OUT] [--json] [--fail-on-diff]
   vyges physical lec prove DESIGN.v --lib L.lib --never NET [--never NET ...] [--bound N]
                           [-o OUT] [--json] [--fail-on-diff]
+  vyges physical lec chain --step A --step B [--step C ...] --lib L.lib [--engine E]
+                          [--keep-netlists DIR] [-o OUT] [--json] [--fail-on-diff]
 
 commands:
   check            combinational: registers cut and matched by instance name
@@ -55,6 +57,12 @@ commands:
   map              register map: each golden register paired with the revised register
                    proved to hold the same state (register correspondence from the all-zero
                    state, one clock); --write-map writes the pairs as a JSON rename map
+  chain            every step of a flow proved equivalent to the step before it, as `check`
+                   proves a pair: --step in flow order, each a gate-level netlist (.v) or a
+                   design database (.odb, written out with the sibling vyges-opendb
+                   write-verilog). One line per pair; the chain is equivalent when every pair is.
+                   An ECO, resize, buffer or clock-tree step keeps register instance names, so
+                   the combinational check applies; a step that renames registers needs `map`.
   prove            property: each --never NET stays 0 on every input sequence from the all-zero
                    register state; --bound N checks cycles 0..N only (needs --features abc)
 
@@ -82,6 +90,10 @@ flags:
                    SAT solver per round, a pair over its conflict limit left undecided; bdd: BDD
                    keys per class; both: sat, then every class re-checked by BDD keys, a class
                    they split being an error
+  --step FILE      chain, repeatable: one step of the flow, in order (.v or .odb); at least two
+  --keep-netlists DIR
+                   chain: where the netlists written from .odb steps go (default: a fresh
+                   directory under the system temporary directory, removed after the run)
   --write-map FILE map: write the proved pairs as {\"golden name\": \"revised name\"}
   -o FILE          write the report to FILE (default: stdout)
   --json           machine-readable JSON instead of text
@@ -93,7 +105,7 @@ flags:
 ";
 
 /// Every command `main` dispatches; the descriptor describes each one (a test holds them together).
-const COMMANDS: [&str; 4] = ["check", "sec", "map", "prove"];
+const COMMANDS: [&str; 5] = ["check", "sec", "map", "prove", "chain"];
 
 /// The thread block's place in [`DESCRIBE`], filled from loom so every engine words it the same.
 const THREADS_TOKEN: &str = "\"@THREADS@\"";
@@ -209,6 +221,27 @@ const DESCRIBE: &str = r#"{
         }
       },
       "assertion": { "id": "property-holds", "field": "verdict", "pass_when": { "in": ["holds", "holds_within"] } }
+    },
+    {
+      "name": "lec.chain",
+      "summary": "every step of a flow proved equivalent to the step before it (gate-level netlists or design databases, written out with vyges-opendb)",
+      "invocation": {
+        "args_template": ["chain", "--lib", "{lib}"],
+        "optional": [{ "arg": "step", "flag": "--step" }, { "arg": "engine", "flag": "--engine" }, { "arg": "keep_netlists", "flag": "--keep-netlists" }, { "arg": "out", "flag": "-o" }],
+        "emits_json": true
+      },
+      "inputs": {
+        "type": "object",
+        "required": ["lib"],
+        "properties": {
+          "step": { "type": "string", "description": "one step of the flow, in order: a gate-level netlist (.v) or a design database (.odb); --step is given once per step, at least twice" },
+          "lib": { "type": "string", "description": "path to the Liberty file (pin directions, cell functions, ff groups)" },
+          "engine": { "type": "string", "enum": ["abc", "bdd", "both"], "description": "the engine for each pair (abc by default in a build with it, bdd otherwise)" },
+          "keep_netlists": { "type": "string", "description": "directory for the netlists written from .odb steps (default: a temporary directory, removed after the run)" },
+          "out": { "type": "string", "description": "write the report to FILE instead of stdout" }
+        }
+      },
+      "assertion": { "id": "chain-equivalent", "field": "equivalent", "pass_when": { "is_true": true } }
     }
   ]
 }
@@ -434,7 +467,7 @@ pub fn main() {
         exit(2);
     }
     // positionals: not a flag, not a flag's value
-    let valued = ["--lib", "--engine", "-o", "--never", "--bound", "--golden-names", "--revised-names", "--ranges", "--write-map", "--hold", "--reset", "--refine"];
+    let valued = ["--lib", "--engine", "-o", "--step", "--keep-netlists", "--never", "--bound", "--golden-names", "--revised-names", "--ranges", "--write-map", "--hold", "--reset", "--refine"];
     let pos: Vec<&String> = args[1..]
         .iter()
         .enumerate()
@@ -442,6 +475,10 @@ pub fn main() {
         .map(|(_, a)| a)
         .collect();
     let cmd = args[0].as_str();
+    if cmd == "chain" {
+        chain(&args);
+        return;
+    }
     if cmd == "prove" {
         let (Some(design), None) = (pos.first(), pos.get(1)) else {
             diag!("error: `prove` needs one DESIGN netlist path\n{USAGE}");
@@ -489,14 +526,7 @@ pub fn main() {
         return;
     }
     let engine = opt(&args, "--engine").unwrap_or_else(|| DEFAULT_ENGINE.into());
-    let report = match engine.as_str() {
-        "bdd" => lec::equivalence(&g, &r, &lib).unwrap_or_else(|e| die(&e)),
-        "abc" | "both" => with_abc(&engine, &g, &r, &lib),
-        other => {
-            diag!("error: unknown --engine {other:?} (bdd, abc or both)\n{USAGE}");
-            exit(2);
-        }
-    };
+    let report = run_check(&engine, &g, &r, &lib);
     emit_lec_events(&report);
     let json = args.iter().any(|a| a == "--json");
     let text = if json {
@@ -520,6 +550,107 @@ pub fn main() {
     }
     if args.iter().any(|a| a == "--fail-on-diff") && !report.equivalent {
         exit(if report.undecided { 4 } else { 3 });
+    }
+}
+
+/// `check`'s proof of one pair with the engine named; an unknown engine exits 2.
+fn run_check(engine: &str, g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib) -> LecReport {
+    match engine {
+        "bdd" => lec::equivalence(g, r, lib).unwrap_or_else(|e| die(&e)),
+        "abc" | "both" => with_abc(engine, g, r, lib),
+        other => {
+            diag!("error: unknown --engine {other:?} (bdd, abc or both)\n{USAGE}");
+            exit(2);
+        }
+    }
+}
+
+/// The netlist of one chain step: a `.v` as it is, a `.odb` written out by the sibling `vyges-opendb` (next to this
+/// binary, else on PATH) into `dir` as `NN-stem.v`. A database that cannot be written out is an error, never a skip.
+fn step_netlist(step: &str, index: usize, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(step);
+    if path.extension().and_then(|e| e.to_str()) != Some("odb") {
+        return Ok(path.to_path_buf());
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("step");
+    let out = dir.join(format!("{index:02}-{stem}.v"));
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("vyges-opendb"))).filter(|p| p.is_file());
+    let bin = sibling.unwrap_or_else(|| std::path::PathBuf::from("vyges-opendb"));
+    let run = std::process::Command::new(&bin)
+        .args(["write-verilog", "--input", step, "--output"])
+        .arg(&out)
+        .output()
+        .map_err(|e| format!("{step}: cannot run {}: {e}", bin.display()))?;
+    let written = std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
+    if !run.status.success() || !written {
+        let why = String::from_utf8_lossy(&run.stderr);
+        return Err(format!("{step}: {} write-verilog failed: {}", bin.display(), why.lines().last().unwrap_or("no output")));
+    }
+    Ok(out)
+}
+
+/// `chain`: each step proved equivalent to the one before it. Exit as `check`: with --fail-on-diff 3 when a pair
+/// differs, 4 when none differs but one is undecided; 2 when a step cannot be read.
+fn chain(args: &[String]) {
+    let steps: Vec<String> = args.windows(2).filter(|w| w[0] == "--step").map(|w| w[1].clone()).collect();
+    if steps.len() < 2 {
+        diag!("error: `chain` needs at least two --step files, in flow order\n{USAGE}");
+        exit(2);
+    }
+    let Some(libp) = opt(args, "--lib") else {
+        diag!("error: `chain` needs --lib\n{USAGE}");
+        exit(2);
+    };
+    let engine = opt(args, "--engine").unwrap_or_else(|| DEFAULT_ENGINE.into());
+    let keep = opt(args, "--keep-netlists");
+    let dir = match &keep {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::env::temp_dir().join(format!("vyges-lec-chain-{}", std::process::id())),
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        die(&format!("{}: {e}", dir.display()));
+    }
+    let lib = Lib::load(&libp).unwrap_or_else(|e| die(&format!("{libp}: {e}")));
+    let mut pairs: Vec<(String, String, LecReport)> = Vec::new();
+    let mut prev: Option<(String, netlist::Netlist)> = None;
+    for (i, step) in steps.iter().enumerate() {
+        let file = step_netlist(step, i, &dir).unwrap_or_else(|e| die(&e));
+        let file = file.to_string_lossy().to_string();
+        let n = netlist::load(&file).unwrap_or_else(|e| die(&format!("{step}: {e}")));
+        if let Some((name, g)) = &prev {
+            let report = run_check(&engine, g, &n, &lib);
+            emit_lec_events(&report);
+            pairs.push((name.clone(), step.clone(), report));
+        }
+        prev = Some((step.clone(), n));
+    }
+    if keep.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let equivalent = pairs.iter().all(|(_, _, r)| r.equivalent);
+    let undecided = pairs.iter().any(|(_, _, r)| r.undecided);
+    let json = args.iter().any(|a| a == "--json");
+    let text = if json {
+        let body: Vec<String> = pairs
+            .iter()
+            .map(|(a, b, r)| format!("{{\"golden\": {}, \"revised\": {}, \"result\": {}}}", json_str(a), json_str(b), render_json(r).trim_end()))
+            .collect();
+        format!("{{\n\"equivalent\": {equivalent},\n\"pairs\": [\n{}\n]\n}}\n", body.join(",\n"))
+    } else {
+        let mut s = String::new();
+        for (a, b, r) in &pairs {
+            let verdict = render_text(r);
+            let verdict = verdict.strip_prefix("vyges-lec — ").unwrap_or(&verdict);
+            s.push_str(&format!("{a} -> {b}: {verdict}"));
+        }
+        let all = if equivalent { "EQUIVALENT ✓" } else if undecided && pairs.iter().all(|(_, _, r)| r.equivalent || r.undecided) { "UNDECIDED ?" } else { "NOT EQUIVALENT ✗" };
+        s.push_str(&format!("vyges-lec chain — {all}  ({} step(s), {} pair(s))\n", steps.len(), pairs.len()));
+        s
+    };
+    emit(args, &text, json);
+    if args.iter().any(|a| a == "--fail-on-diff") && !equivalent {
+        let differs = pairs.iter().any(|(_, _, r)| !r.equivalent && !r.undecided);
+        exit(if differs { 3 } else { 4 });
     }
 }
 
@@ -612,7 +743,6 @@ fn sec(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib) {
 }
 
 /// The `--json` / `-o` / stdout tail both ABC commands share.
-#[cfg(feature = "abc")]
 fn emit(args: &[String], text: &str, json: bool) {
     match opt(args, "-o") {
         Some(p) => {
