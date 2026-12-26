@@ -221,6 +221,8 @@ pub(crate) struct Design<'a> {
     /// [`is_cut`]: Design::is_cut
     /// [`cut_var`]: Design::cut_var
     cut_outside: bool,
+    /// Registers on either clock edge ([`Design::any_edge_model`]).
+    any_edge: bool,
     /// Instance name -> its index, for the register pin endpoints ([`Design::pin_endpoint`]).
     inst_at: HashMap<&'a str, usize>,
 }
@@ -293,7 +295,7 @@ impl<'a> Design<'a> {
         let constants: BTreeMap<&str, bool> = nl.constants.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let alias = resolve_aliases(nl, &driver, &constants);
         let inst_at = nl.insts.iter().enumerate().map(|(i, inst)| (inst.name.as_str(), i)).collect();
-        Design { nl, lib, driver, unknown, constants, alias, sequential: false, cut_outside: false, inst_at }
+        Design { nl, lib, driver, unknown, constants, alias, sequential: false, cut_outside: false, any_edge: false, inst_at }
     }
 
     /// The netlist this view reads.
@@ -324,6 +326,14 @@ impl<'a> Design<'a> {
     /// each cell it cut, so the assumption is in the report, never silent.
     pub(crate) fn register_model(nl: &'a Netlist, lib: &'a Lib) -> Design<'a> {
         Design { cut_outside: true, ..Design::sequential(nl, lib) }
+    }
+
+    /// [`Design::register_model`] with registers on either edge of their clock (a falling-edge
+    /// register, inverters on the way): for a caller that compares a register only with registers
+    /// of the same clock AND edge ([`Cone::clock_of`]), as [`crate::map::equal`] does.
+    #[cfg_attr(not(feature = "sat"), allow(dead_code))]
+    pub(crate) fn any_edge_model(nl: &'a Netlist, lib: &'a Lib) -> Design<'a> {
+        Design { any_edge: true, ..Design::register_model(nl, lib) }
     }
 
     /// Is `net` an output of a state element this model cuts: any register in the combinational
@@ -455,15 +465,51 @@ impl<'a> Design<'a> {
     /// ⛔ Anything else on a clock path (an inverter, other logic, an AND of two clocks, a latch
     /// open on the high phase, a register output, a negedge clock-gate cell) is refused with a
     /// message naming it. `sec` and `prove` keep [`Design::clock_root`]: they refuse every gate.
-    pub(crate) fn clock_path(&self, inst: &Inst, pin: &str) -> Result<(String, Vec<usize>), String> {
+    ///
+    /// The flag returned: an odd number of inverters lies on the way. Only in
+    /// [`Design::any_edge_model`], and only on a path without clock gates; refused otherwise.
+    pub(crate) fn clock_path(&self, inst: &Inst, pin: &str) -> Result<(String, bool, Vec<usize>), String> {
         let net = match src_of(inst, pin)? {
             Src::Net(n) => n,
             Src::Const(_) => return Err(format!("register `{}`: clock pin `{pin}` is tied to a constant", inst.name)),
         };
+        let (net, falls) = if self.any_edge { self.through_inverters(&net)? } else { (net, false) };
         let (root, mut gates) = self.trace_clock(&inst.name, &net, &mut BTreeSet::new())?;
         let mut seen = BTreeSet::new();
         gates.retain(|g| seen.insert(*g));
-        Ok((root, gates))
+        if falls && !gates.is_empty() {
+            return Err(format!("register `{}`: its clock is gated and then inverted; only buffers and inverters, or a clock gate read upright, are modelled", inst.name));
+        }
+        Ok((root, falls, gates))
+    }
+
+    /// `net` followed back through buffers and inverters: the first net something else drives, and
+    /// whether the way there inverts.
+    fn through_inverters(&self, net: &str) -> Result<(String, bool), String> {
+        let mut net = self.alias.get(net).copied().unwrap_or(net).to_string();
+        let (mut falls, mut seen) = (false, BTreeSet::new());
+        while seen.insert(net.clone()) && !self.nl.inputs.contains(&net) {
+            let Some(&(i, out)) = self.driver.get(net.as_str()) else { break };
+            let (b, cell) = (&self.nl.insts[i], &self.lib.cells[&self.nl.insts[i].cell]);
+            if cell.is_seq || cell.clock_gating.is_some() {
+                break;
+            }
+            let (logic, pins) = logic_of(b, cell, out)?;
+            let (pin, inverts) = match &logic {
+                Logic::Func(Func::Port(p)) => (p.clone(), false),
+                Logic::Prim(Op::Buf) if pins.len() == 1 => (pins[0].clone(), false),
+                Logic::Func(Func::Not(f)) => match &**f {
+                    Func::Port(p) => (p.clone(), true),
+                    _ => break,
+                },
+                Logic::Prim(Op::Not) if pins.len() == 1 => (pins[0].clone(), true),
+                _ => break,
+            };
+            let Src::Net(n) = src_of(b, &pin)? else { break };
+            falls ^= inverts;
+            net = self.alias.get(n.as_str()).map_or(n.clone(), |s| s.to_string());
+        }
+        Ok((net, falls))
     }
 
     fn trace_clock(&self, reg: &str, net: &str, seen: &mut BTreeSet<String>) -> Result<(String, Vec<usize>), String> {
@@ -1075,6 +1121,9 @@ pub(crate) struct Cone {
     /// Sequential model only: the primary input each register's clock reaches.
     #[cfg_attr(not(feature = "abc"), allow(dead_code))]
     pub clocks: BTreeSet<String>,
+    /// The register map's model only: per register of `regs`, the primary input its clock pin
+    /// reaches and whether it loads at that input's FALLING edge.
+    pub clock_of: Vec<(String, bool)>,
 }
 
 /// The signal holding register `inst`'s stored value, and the one computing its next value. A
@@ -1134,11 +1183,19 @@ pub(crate) fn seq_cone(d: &Design, endpoints: &[String]) -> Result<Cone, String>
         k += 1;
         let cell = &d.lib.cells[&inst.cell];
         let mut reg = Reg::of(inst, cell, None)?;
+        if reg.falling && !d.any_edge {
+            let on = cell.seq_group.as_ref().and_then(|g| g.attrs.get("clocked_on")).map_or("", String::as_str);
+            return Err(format!("register `{}` ({}): clock `{on}` is not one pin's rising edge", inst.name, inst.cell));
+        }
         if d.cut_outside {
             // the register map: a register behind clock gates loads `en ? next : state`, `en` the
             // AND of what each gate latches ([`Design::clock_path`])
-            let (root, gates) = d.clock_path(inst, &reg.clock)?;
-            c.clocks.insert(root);
+            let (root, inverted, gates) = d.clock_path(inst, &reg.clock)?;
+            if reg.falling && !gates.is_empty() {
+                return Err(format!("register `{}` ({}): a falling-edge register behind a clock gate is not modelled", inst.name, inst.cell));
+            }
+            c.clocks.insert(root.clone());
+            c.clock_of.push((root, inverted ^ reg.falling));
             let mut en: Option<Func> = None;
             for g in gates {
                 let net = gate_net(&d.nl.insts[g].name);
@@ -1186,6 +1243,8 @@ pub(crate) fn seq_cone(d: &Design, endpoints: &[String]) -> Result<Cone, String>
 #[cfg_attr(not(feature = "abc"), allow(dead_code))]
 struct Reg {
     clock: String,
+    /// loads at its clock pin's falling edge
+    falling: bool,
     next: Func,
     iq: (String, Func),
     iqn: (String, Func),
@@ -1228,8 +1287,12 @@ impl Reg {
                 .map(|e| Func::parse_in(e, |p| inputs.contains(&p)).ok_or_else(|| format!("{}: `{key}` `{e}` does not parse over its input pins", what())))
                 .transpose()
         };
-        let clock = match parse("clocked_on")? {
-            Some(Func::Port(p)) => p,
+        let (clock, falling) = match parse("clocked_on")? {
+            Some(Func::Port(p)) => (p, false),
+            Some(Func::Not(f)) if matches!(*f, Func::Port(_)) => match *f {
+                Func::Port(p) => (p, true),
+                _ => unreachable!("matched just above"),
+            },
             Some(_) => return Err(format!("{}: clock `{}` is not one pin's rising edge", what(), g.attrs["clocked_on"])),
             None => return Err(format!("{}: its `ff` has no `clocked_on`", what())),
         };
@@ -1286,7 +1349,7 @@ impl Reg {
             ),
             _ => (iq_shown.clone(), Func::Not(Box::new(iq_shown)), forced(next_state)),
         };
-        Ok(Reg { clock, next, iq: (g.iq.clone(), iq), iqn: (g.iqn.clone(), iqn) })
+        Ok(Reg { clock, falling, next, iq: (g.iq.clone(), iq), iqn: (g.iqn.clone(), iqn) })
     }
 
     /// Output pin `out`'s function over the input pins and [`STATE`]: the pin's Liberty function with

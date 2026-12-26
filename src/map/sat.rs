@@ -106,7 +106,7 @@ fn split_class<'m>(
         let mut home = None;
         for (p, part) in parts.iter().enumerate() {
             let head = part[0];
-            if closed[p] || !sims.same(head, r) {
+            if closed[p] || !super::may_share(models, head, r) || !sims.same(head, r) {
                 continue;
             }
             match rs.prove(models, head, r, class_of)? {
@@ -380,7 +380,7 @@ fn resimulate_counter_examples(models: &[&Model], sim: &[Compiled], class_of: &[
             .iter()
             .map(|n| {
                 let (ci, neg) = co.get(n.as_str()).copied().unwrap_or((usize::MAX, false));
-                let w = word(&Var::Class(ci));
+                let w = if ci == super::CONST { 0 } else { word(&Var::Class(ci)) };
                 if neg { !w } else { w }
             })
             .collect();
@@ -486,6 +486,23 @@ impl<'m> RoundSolver<'m> {
         }
         let a = next_lit(&mut self.cnf, &mut self.vars, &mut self.lit[h.0], models[h.0], h, &class_of[h.0])?;
         let b = next_lit(&mut self.cnf, &mut self.vars, &mut self.lit[m.0], models[m.0], m, &class_of[m.0])?;
+        self.differ(a, b)
+    }
+
+    /// Two nets of the cones (a model and a net each) carry the same value under `class_of`:
+    /// proved, not over the limit.
+    pub(crate) fn same_net(&mut self, models: &[&'m Model], a: (usize, &str), b: (usize, &str), class_of: &[ClassOf]) -> Result<bool, String> {
+        self.calls += 1;
+        if needs_recycle(self.cnf.n, self.calls) {
+            self.recycle();
+        }
+        let x = net_lit(&mut self.cnf, &mut self.vars, &mut self.lit[a.0], models[a.0], a.1, &class_of[a.0])?;
+        let y = net_lit(&mut self.cnf, &mut self.vars, &mut self.lit[b.0], models[b.0], b.1, &class_of[b.0])?;
+        Ok(matches!(self.differ(x, y)?, Outcome::Unsat | Outcome::Structural))
+    }
+
+    /// Can the literals `a` and `b` differ?
+    fn differ(&mut self, a: i32, b: i32) -> Result<Outcome, String> {
         let d = self.cnf.xor2(a, b);
         if d == -T {
             return Ok(Outcome::Structural);
@@ -529,12 +546,11 @@ pub(crate) fn cross_check_with_bdd(models: &[&Model], classes: &[Vec<RegId>], in
     Ok((checked, unchecked))
 }
 
-/// The gates of register `r`'s next-state cone that `done` does not hold, in cone order.
-fn cone_gates(model: &Model, r: RegId, done: &dyn Fn(&str) -> bool) -> Vec<usize> {
+/// The gates of `net`'s cone that `done` does not hold, in cone order.
+fn cone_gates(model: &Model, net: &str, done: &dyn Fn(&str) -> bool) -> Vec<usize> {
     let c = &model.cone;
-    let net = next_net(&model.regs[r.1].instance);
     let mut need: FxHashSet<usize> = FxHashSet::default();
-    let mut stack: Vec<usize> = if done(&net) { Vec::new() } else { model.gate.get(&net).copied().into_iter().collect() };
+    let mut stack: Vec<usize> = if done(net) { Vec::new() } else { model.gate.get(net).copied().into_iter().collect() };
     while let Some(k) = stack.pop() {
         if !need.insert(k) {
             continue;
@@ -558,10 +574,16 @@ fn cone_gates(model: &Model, r: RegId, done: &dyn Fn(&str) -> bool) -> Vec<usize
 /// gates already in `lit` (this round) are not encoded again. A state reads its class's variable
 /// before a free input of the same net, as the BDD builder does.
 fn next_lit<'m>(cnf: &mut Cnf, vars: &mut FxHashMap<Var, i32>, lit: &mut FxHashMap<&'m str, i32>, model: &'m Model, r: RegId, co: &ClassOf) -> Result<i32, String> {
-    let c = &model.cone;
     let inst = &model.regs[r.1].instance;
-    let net = next_net(inst);
-    let order = cone_gates(model, r, &|n| lit.contains_key(n));
+    let y = net_lit(cnf, vars, lit, model, &next_net(inst), co)?;
+    let neg = co.get(&state_net(inst)).is_some_and(|x| x.1);
+    Ok(if neg { -y } else { y })
+}
+
+/// The literal of `net`, a gate output of the cone.
+fn net_lit<'m>(cnf: &mut Cnf, vars: &mut FxHashMap<Var, i32>, lit: &mut FxHashMap<&'m str, i32>, model: &'m Model, net: &str, co: &ClassOf) -> Result<i32, String> {
+    let c = &model.cone;
+    let order = cone_gates(model, net, &|n| lit.contains_key(n));
     let mut var = |cnf: &mut Cnf, name: Var| -> i32 { *vars.entry(name).or_insert_with(|| cnf.fresh()) };
     for k in order {
         let g = &c.gates[k];
@@ -574,7 +596,7 @@ fn next_lit<'m>(cnf: &mut Cnf, vars: &mut FxHashMap<Var, i32>, lit: &mut FxHashM
                     None => {
                         let x = if model.state.contains(n.as_str()) {
                             let (ci, neg) = co.get(n.as_str()).copied().unwrap_or((usize::MAX, false));
-                            let x = var(cnf, Var::Class(ci));
+                            let x = if ci == super::CONST { -T } else { var(cnf, Var::Class(ci)) };
                             if neg { -x } else { x }
                         } else if let Some(v) = c.free.get(n) {
                             var(cnf, Var::Input(v.clone()))
@@ -593,9 +615,7 @@ fn next_lit<'m>(cnf: &mut Cnf, vars: &mut FxHashMap<Var, i32>, lit: &mut FxHashM
         };
         lit.insert(g.out.as_str(), y);
     }
-    let y = lit.get(net.as_str()).copied().ok_or_else(|| format!("net `{net}` is not in the cone"))?;
-    let neg = co.get(&state_net(inst)).is_some_and(|x| x.1);
-    Ok(if neg { -y } else { y })
+    lit.get(net).copied().ok_or_else(|| format!("net `{net}` is not in the cone"))
 }
 
 /// A CNF under construction: clauses over variables 1..=n, literal -v is NOT v; variable 1 is the

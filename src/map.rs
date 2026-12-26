@@ -76,6 +76,8 @@ pub(crate) const FREE_ENABLE: &str = "<clock-gate enable>";
 pub const BDD_LIMIT: usize = 1 << 20;
 
 #[cfg(feature = "sat")]
+pub mod equal;
+#[cfg(feature = "sat")]
 mod sat;
 #[cfg(feature = "sat")]
 pub use sat::PAIR_CONFLICTS;
@@ -302,6 +304,7 @@ fn register_map_at(golden: &Netlist, revised: &Netlist, lib: &Lib, names: (Namin
     let stim = Stimulus::of(&[&g, &r]).with(holds);
     let (sigs, freed) = simulate_freeing_stuck_enables(&[&gm, &rm], &stim)?;
     let (classes, mut inv) = candidate_classes(&[&gm, &rm], &sigs);
+    let classes = split_by_clock(&[&gm, &rm], classes);
     let (mut classes, by_name) = split_constant_classes_by_name(&[&gm, &rm], &sigs, classes, &mut inv);
     let candidates = classes.clone();
     let mut effort = SatEffort::default();
@@ -317,6 +320,14 @@ fn register_map_at(golden: &Netlist, revised: &Netlist, lib: &Lib, names: (Namin
     rep.free_enables = freed.iter().flatten().filter_map(|n| gate_of(n).map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect();
     Ok(rep)
 }
+
+/// A register's clock: the primary input it reaches, and whether it loads at the falling edge.
+/// `None`: a register that holds a constant, in step with every clock.
+type Clock = Option<(String, bool)>;
+
+/// The class every state net of which reads 0 (1 when inverted): the one holding a model's
+/// `constant` register ([`equal`]).
+const CONST: usize = usize::MAX - 1;
 
 /// One design in the sequential model: its cone, the registers in it, and where each gate is.
 pub(crate) struct Model {
@@ -334,10 +345,20 @@ pub(crate) struct Model {
     /// Nets read by a register's cone that nothing drives (no cell, no port, no tie): each is a
     /// free input of this design ALONE ([`undriven_nets`]).
     undriven: Vec<String>,
+    /// Each register's clock.
+    clock: Vec<Clock>,
+    /// The register added to stand for the constant 0 ([`equal`]), if any.
+    constant: Option<usize>,
 }
 
 /// Stage 1: the cone of every register's outputs, with each register's next-state gate.
 pub(crate) fn model(d: &Design, side: Side, naming: Naming) -> Result<Model, String> {
+    model_with(d, side, naming, &|_| Vec::new(), &|_| {})
+}
+
+/// [`model`] whose cone also holds the nets `extra` names for each register instance (and for
+/// `""`, once), then changed by `finish` before it is indexed.
+fn model_with(d: &Design, side: Side, naming: Naming, extra: &dyn Fn(&str) -> Vec<String>, finish: &dyn Fn(&mut Cone)) -> Result<Model, String> {
     let (nl, lib) = (d.netlist(), d.liberty());
     let mut endpoints = Vec::new();
     let mut name_of: HashMap<&str, String> = HashMap::new();
@@ -370,7 +391,13 @@ pub(crate) fn model(d: &Design, side: Side, naming: Naming) -> Result<Model, Str
             _ => unobserved.push(RegName { side, instance: inst.name.clone(), name: inst.name.clone() }),
         }
     }
-    let cone = seq_cone(d, &endpoints)?;
+    let mut more = extra("");
+    for i in name_of.keys().copied().collect::<BTreeSet<&str>>() {
+        more.extend(extra(i));
+    }
+    endpoints.extend(more);
+    let mut cone = seq_cone(d, &endpoints)?;
+    finish(&mut cone);
     let regs = cone
         .regs
         .iter()
@@ -379,7 +406,8 @@ pub(crate) fn model(d: &Design, side: Side, naming: Naming) -> Result<Model, Str
     let gate = cone.gates.iter().enumerate().map(|(k, g)| (g.out.clone(), k)).collect();
     let state = cone.regs.iter().map(|r| state_net(r)).collect();
     let undriven = undriven_nets(d, &cone);
-    Ok(Model { side, cone, regs, gate, state, unobserved, cut, undriven })
+    let clock = cone.clock_of.iter().cloned().map(Some).collect();
+    Ok(Model { side, cone, regs, gate, state, unobserved, cut, undriven, clock, constant: None })
 }
 
 /// L8: the nets a cone reads as free inputs that are neither a primary input nor a cut cell's or
@@ -551,6 +579,15 @@ pub(crate) fn simulate_freeing_stuck_enables(models: &[&Model], stim: &Stimulus)
 /// `sigs[m][k]` (model `m`'s register `k`) and, per model, the clock-gate enable nets that
 /// never asserted after [`RESET_CYCLES`].
 pub(crate) fn simulate(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<String>]) -> Result<Simulated, String> {
+    let (raw, stuck) = simulate_defined(models, stim, free)?;
+    Ok((raw.iter().map(|m| m.iter().map(|(v, k)| defined_signature(v, k)).collect()).collect(), stuck))
+}
+
+/// Per register its value and which bits of it are defined, a word per cycle.
+type Defined = Vec<(Vec<u64>, Vec<u64>)>;
+
+/// [`simulate`] as computed: the states of every model with their undefined bits marked.
+fn simulate_defined(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<String>]) -> Result<(Vec<Defined>, Vec<BTreeSet<String>>), String> {
     let mut out = Vec::new();
     let mut stuck_all = Vec::new();
     for (mi, m) in models.iter().enumerate() {
@@ -604,7 +641,7 @@ pub(crate) fn simulate(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<Stri
                 (state[k], known[k]) = val.get(nexts[k].as_str()).copied().ok_or_else(|| format!("register `{r}` has no next-state gate"))?;
             }
         }
-        out.push(sig.iter().zip(&sig_known).map(|(v, k)| defined_signature(v, k)).collect());
+        out.push(sig.into_iter().zip(sig_known).collect());
         stuck_all.push(c.gates.iter().filter(|g| gate_of(&g.out).is_some() && !asserted.contains(g.out.as_str())).map(|g| g.out.clone()).collect());
     }
     Ok((out, stuck_all))
@@ -704,6 +741,32 @@ pub(crate) fn candidate_classes(models: &[&Model], sigs: &[Vec<Vec<u64>>]) -> (V
         }
     }
     (classes, inv)
+}
+
+/// Two registers may hold one value by the proof only when they load at the same edge of the same
+/// clock: the proof takes one step of every register at once, and with several clocks a step is
+/// one of them. A register that is constant agrees with any (`head`, a class's first member, is
+/// then the constant itself).
+fn may_share(models: &[&Model], head: RegId, r: RegId) -> bool {
+    models[head.0].constant == Some(head.1) || models[head.0].clock[head.1] == models[r.0].clock[r.1]
+}
+
+/// Each candidate class split by clock and edge ([`may_share`]); a class of constants stays whole.
+///
+/// 🔑 Why one step of one clock keeps the proof: when every class holds one value and a clock
+/// ticks, the members of a class either all load, the same next value, or all stay.
+pub(crate) fn split_by_clock(models: &[&Model], classes: Vec<Vec<RegId>>) -> Vec<Vec<RegId>> {
+    let mut out: Vec<Vec<RegId>> = Vec::with_capacity(classes.len());
+    for cl in classes {
+        let from = out.len();
+        for r in cl {
+            match out[from..].iter_mut().find(|p| may_share(models, p[0], r)) {
+                Some(p) => p.push(r),
+                None => out.push(vec![r]),
+            }
+        }
+    }
+    out
 }
 
 /// Stage 3b: a candidate class whose members NEVER toggled (every register constant in every
@@ -1003,6 +1066,7 @@ type ClassOf = FxHashMap<String, (usize, bool)>;
 fn class_index(models: &[&Model], classes: &[Vec<RegId>], inv: &dyn Fn(RegId) -> bool) -> Vec<ClassOf> {
     let mut class_of: Vec<ClassOf> = vec![FxHashMap::default(); models.len()];
     for (ci, cl) in classes.iter().enumerate() {
+        let ci = if cl.first().is_some_and(|&(m, k)| models[m].constant == Some(k)) { CONST } else { ci };
         for &(m, k) in cl {
             class_of[m].insert(state_net(&models[m].regs[k].instance), (ci, inv((m, k))));
         }

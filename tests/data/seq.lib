@@ -37,6 +37,12 @@ library (seq) {
     pin (Q) { direction : output; function : "IQ"; }
   }
   /* cleared while RESET_B is low */
+  cell (DFN) {
+    ff (IQ, IQN) { clocked_on : "!CKN"; next_state : "D"; }
+    pin (CKN) { direction : input; clock : true; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
   cell (DFR) {
     ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "!RESET_B"; }
     pin (CK) { direction : input; clock : true; }

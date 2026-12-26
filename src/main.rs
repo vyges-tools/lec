@@ -45,6 +45,9 @@ usage:
                           [--ranges RANGES.json] [--hold NET=0|1]... [--reset NET=0|1]...
                           [--refine sat|bdd|both]
                           [--write-map MAP.json] [-o OUT] [--json] [--fail-on-diff]
+  vyges physical lec equal GOLDEN.v REVISED.v --lib L.lib [--ranges RANGES.json]
+                          [--hold NET=0|1]... [--reset NET=0|1]... [--conflicts N]
+                          [-o OUT] [--json] [--fail-on-diff]
   vyges physical lec prove DESIGN.v --lib L.lib --never NET [--never NET ...] [--bound N]
                           [-o OUT] [--json] [--fail-on-diff]
   vyges physical lec chain --step A --step B [--step C ...] --lib L.lib [--engine E]
@@ -63,6 +66,10 @@ commands:
                    write-verilog). One line per pair; the chain is equivalent when every pair is.
                    An ECO, resize, buffer or clock-tree step keeps register instance names, so
                    the combinational check applies; a step that renames registers needs `map`.
+  equal            the outputs of two netlists proved the same from reset on, whatever became of
+                   the registers: renamed, merged, folded away when constant, stored inverted.
+                   Several clocks and both edges; a generated clock is refused. EQUAL, DIFFERENT
+                   (seen in simulation, with the cycle) or NOT PROVED (needs the `sat` feature)
   prove            property: each --never NET stays 0 on every input sequence from the all-zero
                    register state; --bound N checks cycles 0..N only (needs --features abc)
 
@@ -90,6 +97,8 @@ flags:
                    SAT solver per round, a pair over its conflict limit left undecided; bdd: BDD
                    keys per class; both: sat, then every class re-checked by BDD keys, a class
                    they split being an error
+  --conflicts N    equal: the solver's effort for one obligation (default 1000); more for wide
+                   comparators and multipliers it gave up on
   --step FILE      chain, repeatable: one step of the flow, in order (.v or .odb); at least two
   --keep-netlists DIR
                    chain: where the netlists written from .odb steps go (default: a fresh
@@ -99,13 +108,14 @@ flags:
   --json           machine-readable JSON instead of text
   --fail-on-diff   exit 3 if the designs are not equivalent (prove: a net can be 1;
                    map: a register of either design is not in a one-to-one pair),
+                   equal: 3 seen to differ, 4 not proved;
                    4 if undecided (CI gate); without it a verdict exits 0
   --describe       print a machine-readable JSON description of every command
   -h, --help · -V, --version
 ";
 
 /// Every command `main` dispatches; the descriptor describes each one (a test holds them together).
-const COMMANDS: [&str; 5] = ["check", "sec", "map", "prove", "chain"];
+const COMMANDS: [&str; 6] = ["check", "sec", "map", "equal", "prove", "chain"];
 
 /// The thread block's place in [`DESCRIBE`], filled from loom so every engine words it the same.
 const THREADS_TOKEN: &str = "\"@THREADS@\"";
@@ -200,6 +210,30 @@ const DESCRIBE: &str = r#"{
         }
       },
       "assertion": { "id": "registers-one-to-one", "field": "one_to_one", "pass_when": { "is_true": true } }
+    },
+    {
+      "name": "lec.equal",
+      "summary": "the outputs of two netlists proved the same from reset on, whatever became of the registers (renamed, merged, folded away when constant, stored inverted); several clocks and both edges",
+      "invocation": {
+        "args_template": ["equal", "{golden}", "{revised}", "--lib", "{lib}"],
+        "optional": [{ "arg": "ranges", "flag": "--ranges" }, { "arg": "hold", "flag": "--hold" }, { "arg": "reset", "flag": "--reset" }, { "arg": "conflicts", "flag": "--conflicts" }, { "arg": "out", "flag": "-o" }],
+        "emits_json": true
+      },
+      "inputs": {
+        "type": "object",
+        "required": ["golden", "revised", "lib"],
+        "properties": {
+          "golden": { "type": "string", "description": "path to the golden gate-level netlist" },
+          "revised": { "type": "string", "description": "path to the revised gate-level netlist" },
+          "lib": { "type": "string", "description": "path to the Liberty file (pin directions, cell functions, ff groups)" },
+          "ranges": { "type": "string", "description": "declared vector ranges (syn sv-ranges): the revised netlist's port bits are renumbered to the elaborated numbering before ports are paired by name" },
+          "hold": { "type": "string", "description": "NET=0|1: hold a primary input constant in both designs during the simulation only (the proof keeps it free); repeatable" },
+          "reset": { "type": "string", "description": "NET=0|1: treat a primary input as an asynchronous reset with this inactive value, active first, during the simulation only; repeatable" },
+          "conflicts": { "type": "string", "description": "the solver's effort for one obligation (default 1000)" },
+          "out": { "type": "string", "description": "write the report to FILE instead of stdout" }
+        }
+      },
+      "assertion": { "id": "outputs-equal", "field": "equal", "pass_when": { "is_true": true } }
     },
     {
       "name": "lec.prove",
@@ -467,7 +501,7 @@ pub fn main() {
         exit(2);
     }
     // positionals: not a flag, not a flag's value
-    let valued = ["--lib", "--engine", "-o", "--step", "--keep-netlists", "--never", "--bound", "--golden-names", "--revised-names", "--ranges", "--write-map", "--hold", "--reset", "--refine"];
+    let valued = ["--lib", "--engine", "-o", "--step", "--keep-netlists", "--never", "--bound", "--golden-names", "--revised-names", "--ranges", "--write-map", "--hold", "--reset", "--refine", "--conflicts"];
     let pos: Vec<&String> = args[1..]
         .iter()
         .enumerate()
@@ -523,6 +557,10 @@ pub fn main() {
     }
     if cmd == "map" {
         register_map(&args, &g, &r, &lib);
+        return;
+    }
+    if cmd == "equal" {
+        equal(&args, &g, &r, &lib);
         return;
     }
     let engine = opt(&args, "--engine").unwrap_or_else(|| DEFAULT_ENGINE.into());
@@ -897,6 +935,112 @@ fn naming(args: &[String], flag: &str) -> vyges_lec::map::Naming {
 fn pairs_as(v: &[(String, String)], a: &str, b: &str) -> String {
     let rows: Vec<String> = v.iter().map(|(x, y)| format!("{{\"{a}\": {}, \"{b}\": {}}}", json_str(x), json_str(y))).collect();
     format!("[{}]", rows.join(", "))
+}
+
+/// `--ranges` on the revised netlist: its port bits renumbered to the elaborated numbering.
+#[cfg(feature = "sat")]
+fn renumbered(args: &[String], r: &netlist::Netlist) -> Option<netlist::Netlist> {
+    let ranges = vyges_loom::sdc_rtl_map::load_ranges(&opt(args, "--ranges")?).unwrap_or_else(|e| die(&e));
+    let n = vyges_loom::sdc_rtl_map::renumber_ports(r, &ranges);
+    for (b, what) in n.out_of_range.iter().map(|(b, _)| (b, "lies outside its declared range")).chain(n.name_taken.iter().map(|(b, _)| (b, "would take another net's name"))) {
+        vyges_events::emit(&vyges_events::Event::new("vyges-lec", vyges_events::Severity::Warn, format!("revised port bit {b} {what}: left as written")).with_code("LEC-MAP-RANGES"));
+    }
+    Some(n.netlist)
+}
+
+/// `equal`: the outputs of two netlists from reset on, whatever their registers. Exit code with
+/// `--fail-on-diff`: 3 seen to differ, 4 not proved.
+#[cfg(feature = "sat")]
+fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib) {
+    use vyges_events::{Event, Severity};
+    use vyges_lec::map::{equal as eq, RegName, Side, SimHolds};
+    let r = &renumbered(args, r).unwrap_or_else(|| r.clone());
+    let holds = SimHolds { hold: net_values(args, "--hold"), reset: net_values(args, "--reset") };
+    let conflicts = opt(args, "--conflicts").map_or(eq::CONFLICTS, |n| match n.parse::<i32>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            diag!("error: --conflicts wants a number above 0, got {n:?}");
+            exit(2)
+        }
+    });
+    let rep = eq::equal(g, r, lib, &holds, conflicts).unwrap_or_else(|e| die(&e));
+    let (word, code, sev) = match rep.verdict {
+        eq::Verdict::Equal => ("EQUAL ✓", "LEC-EQUAL", Severity::Info),
+        eq::Verdict::Different => ("DIFFERENT ✗", "LEC-DIFFERENT", Severity::Error),
+        eq::Verdict::NotProved => ("NOT PROVED ✗", "LEC-NOT-PROVED", Severity::Warn),
+    };
+    let total = rep.proved + rep.unproved.len();
+    let head = format!("{} of {total} output(s) proved; {} and {} register(s), {} and {} of them constant; {} clock(s)", rep.proved, rep.registers.0, rep.registers.1, rep.constant.0, rep.constant.1, rep.clocks.len());
+    vyges_events::emit(&Event::new("vyges-lec", sev, format!("{word} {head}")).with_code(code));
+    let regs = |v: &[RegName]| v.iter().map(|x| format!("{} {}", if x.side == Side::Golden { "golden" } else { "revised" }, x.name)).collect::<Vec<_>>();
+    let pairs = |v: &[(String, String)]| v.iter().map(|(a, b)| format!("{a} ~ {b}")).collect::<Vec<_>>();
+    let lists: [(&str, Vec<String>); 8] = [
+        ("only_golden", rep.only_golden.clone()),
+        ("only_revised", rep.only_revised.clone()),
+        ("undriven", regs(&rep.undriven)),
+        ("cut", regs(&rep.cut)),
+        ("resets", pairs(&rep.resets)),
+        ("undecided", regs(&rep.undecided)),
+        ("causes", pairs(&rep.causes)),
+        ("clocks", rep.clocks.iter().cloned().collect()),
+    ];
+    let text = if args.iter().any(|a| a == "--json") {
+        let list = |v: &[String]| format!("[{}]", v.iter().map(|x| json_str(x)).collect::<Vec<_>>().join(", "));
+        let un: Vec<String> = rep.unproved.iter().map(|(o, s)| format!("{}: {}", json_str(o), s.as_ref().map_or("null".into(), |s| format!("{{\"cycle\": {}, \"golden\": {}}}", s.cycle, u8::from(s.golden))))).collect();
+        let rows: Vec<String> = lists.iter().map(|(k, v)| format!("  \"{k}\": {},\n", list(v))).collect();
+        let resets: Vec<String> = rep.reset_inputs.iter().map(|(n, v)| format!("{}: {}", json_str(n), u8::from(*v))).collect();
+        format!(
+            "{{\n  \"verdict\": \"{}\",\n  \"equal\": {},\n  \"proved\": {},\n  \"unproved\": {{{}}},\n  \"golden_registers\": {},\n  \"revised_registers\": {},\n  \"golden_constant\": {},\n  \"revised_constant\": {},\n{}  \"reset_inputs\": {{{}}},\n  \"rounds\": {}\n}}\n",
+            match rep.verdict {
+                eq::Verdict::Equal => "equal",
+                eq::Verdict::Different => "different",
+                eq::Verdict::NotProved => "not_proved",
+            },
+            rep.verdict == eq::Verdict::Equal,
+            rep.proved,
+            un.join(", "),
+            rep.registers.0,
+            rep.registers.1,
+            rep.constant.0,
+            rep.constant.1,
+            rows.concat(),
+            resets.join(", "),
+            rep.rounds
+        )
+    } else {
+        let mut s = format!("vyges-lec equal — {word}  {head}\n");
+        for (o, d) in &rep.unproved {
+            s += &match d {
+                Some(d) => format!("  differs     {o}  in cycle {}: golden {}, revised {}\n", d.cycle, u8::from(d.golden), u8::from(!d.golden)),
+                None => format!("  not proved  {o}  (no difference seen in simulation)\n"),
+            };
+        }
+        for (k, v) in &lists {
+            for x in v {
+                s += &format!("  {:<11} {x}\n", k.replace('_', " "));
+            }
+        }
+        for (n, v) in &rep.reset_inputs {
+            s += &format!("  reset input {n}  (simulation holds it active first, then at {})\n", u8::from(*v));
+        }
+        s + &format!("  proof       {} round(s), {} proved, {} structural, {} disproved, {} given up\n", rep.rounds, rep.sat.proved, rep.sat.structural, rep.sat.disproved, rep.sat.gave_up)
+    };
+    match opt(args, "-o") {
+        Some(p) => std::fs::write(&p, &text).unwrap_or_else(|e| die(&format!("{p}: {e}"))),
+        None => print!("{text}"),
+    }
+    if args.iter().any(|a| a == "--fail-on-diff") {
+        match rep.verdict {
+            eq::Verdict::Equal => {}
+            eq::Verdict::Different => exit(3),
+            eq::Verdict::NotProved => exit(4),
+        }
+    }
+}
+
+#[cfg(not(feature = "sat"))]
+fn equal(_: &[String], _: &netlist::Netlist, _: &netlist::Netlist, _: &Lib) {
+    die("`equal` needs the `sat` feature (built without it)");
 }
 
 /// `map`: the proved register map, its report, `--write-map`, and its exit code (3 with

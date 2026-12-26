@@ -114,6 +114,31 @@ vyges-lec sec — NOT EQUIVALENT ✗  (1 output(s) compared; 1 vs 2 register(s))
   interpolation and PDR). A difference comes with the inputs of every cycle up to it, and is
   replayed on both designs before it is reported.
 
+## The same outputs, whatever the registers (`equal`)
+
+`check` pairs registers by name and `map` looks for a partner for each. A synthesised netlist has
+neither: a register that never changes is gone, two equal ones are merged, every name is new.
+`equal` asks only what matters outside: *does every output carry the same value, from reset on?*
+
+```sh
+vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
+```
+
+- The proof is `map`'s register correspondence, with two additions: a register proved constant is
+  read as that constant, in both designs, and each output is a member of the classes, so it is
+  proved like a register.
+- **Several clocks and both edges.** Only registers on the same edge of the same clock may be held
+  equal, so the proof holds for a tick of any one of them. A clock the design makes itself (a
+  divider's output) is refused.
+- Clear and preset are compared as functions of their own: a register cleared at once is not the
+  same as one that waits for its clock.
+- **EQUAL**: every output proved, none missing on either side, no net left undriven, no latch or
+  memory read. **DIFFERENT**: a simulation from undefined registers shows both values and they
+  differ; the report names the output, the cycle and the register where it starts. **NOT PROVED**:
+  neither. With `--fail-on-diff`: 0, 3, 4.
+- `--conflicts N` gives the solver more effort for one obligation (wide comparators, multipliers).
+- Like `map`, it holds from the state a reset leaves, not from an arbitrary one.
+
 ## Property checking (`prove`)
 
 The same sequential model answers a safety question about one netlist: *can this net ever
