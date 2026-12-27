@@ -139,6 +139,9 @@ vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
   memory read. **DIFFERENT**: a simulation from undefined registers shows both values and they
   differ; the report names the output, the cycle and the register where it starts. **NOT PROVED**:
   neither. With `--fail-on-diff`: 0, 3, 4.
+- **Where a proof stops**: `stops at` lists the registers without a partner, by the net each one
+  drives, those first whose inputs all have one: there the two designs differ, or a fact about the
+  reachable states is missing. `apart` lists registers of one name whose values differ in simulation.
 - `--conflicts N` gives the solver more effort for one obligation (wide comparators, multipliers).
 - Like `map`, it holds from the state a reset leaves, not from an arbitrary one.
 

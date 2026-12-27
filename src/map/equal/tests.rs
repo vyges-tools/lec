@@ -36,6 +36,8 @@ fn a_wrong_gate_is_seen_and_its_register_named() {
     assert_eq!(r.verdict, Verdict::Different);
     assert!(r.unproved["y"].as_ref().unwrap().cycle >= 1, "{r:?}");
     assert!(r.causes.iter().any(|c| c.0 == "r"), "{r:?}");
+    // the register itself is where the proof stops, in both designs
+    assert_eq!(r.frontier.iter().map(|s| (s.reads_alone, s.revised, s.net.as_str())).collect::<Vec<_>>(), [(0, false, "y"), (0, true, "y")]);
 }
 
 /// ⛔ A difference no simulated run reaches is never called equal: here it takes 1024 enabled

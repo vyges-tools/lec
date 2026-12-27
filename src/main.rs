@@ -983,7 +983,11 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
     vyges_events::emit(&Event::new("vyges-lec", sev, format!("{word} {head}")).with_code(code));
     let regs = |v: &[RegName]| v.iter().map(|x| format!("{} {}", if x.side == Side::Golden { "golden" } else { "revised" }, x.name)).collect::<Vec<_>>();
     let pairs = |v: &[(String, String)]| v.iter().map(|(a, b)| format!("{a} ~ {b}")).collect::<Vec<_>>();
-    let lists: [(&str, Vec<String>); 8] = [
+    let stops: Vec<String> = rep.frontier.iter().map(|s| format!("{} {}: reads {} without a partner{}", if s.revised { "revised" } else { "golden" }, s.net, s.reads_alone, if s.had_candidate { ", told apart by the proof" } else { ", told apart in simulation" })).collect();
+    let apart: Vec<String> = rep.apart.iter().map(|(n, s)| format!("{n}: cycle {}, golden {}, revised {}", s.cycle, u8::from(s.golden), u8::from(!s.golden))).collect();
+    let lists: [(&str, Vec<String>); 10] = [
+        ("apart", apart),
+        ("stops_at", stops),
         ("only_golden", rep.only_golden.clone()),
         ("only_revised", rep.only_revised.clone()),
         ("undriven", regs(&rep.undriven)),
@@ -1032,6 +1036,9 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         }
         for (n, v) in &rep.reset_inputs {
             s += &format!("  reset input {n}  (simulation holds it active first, then at {})\n", u8::from(*v));
+        }
+        if rep.alone != (0, 0) {
+            s += &format!("  {} and {} register(s) without a partner\n", rep.alone.0, rep.alone.1);
         }
         s + &format!("  proof       {} round(s), {} proved, {} structural, {} disproved, {} given up\n", rep.rounds, rep.sat.proved, rep.sat.structural, rep.sat.disproved, rep.sat.gave_up)
     };

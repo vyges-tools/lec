@@ -62,6 +62,18 @@ pub struct Seen {
     pub golden: bool,
 }
 
+/// A register without a partner although everything it reads has one, or next to that.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stop {
+    /// Registers it reads that have no partner themselves.
+    pub reads_alone: usize,
+    pub revised: bool,
+    pub net: String,
+    /// A register of the other design had its values in simulation: the proof told them apart, not
+    /// a run.
+    pub had_candidate: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EqualReport {
     pub verdict: Verdict,
@@ -88,10 +100,21 @@ pub struct EqualReport {
     pub undecided: Vec<RegName>,
     /// Where the difference starts ([`attribute`]), when something is not proved.
     pub causes: Vec<(String, String)>,
+    /// Where the proof stops ([`frontier`]), by the net each register drives; and how many registers
+    /// of each design hold a value the other has nowhere.
+    pub frontier: Vec<Stop>,
+    /// Registers without a partner that drive a net of ONE name in both designs and show different
+    /// defined values in simulation, the earliest first: net, cycle, golden value. A name only
+    /// points here; nothing is decided by it.
+    pub apart: Vec<(String, Seen)>,
+    pub alone: (usize, usize),
     pub rounds: usize,
     pub sat: SatEffort,
     pub reset_inputs: Vec<(String, bool)>,
 }
+
+/// How many registers of [`EqualReport::frontier`] are kept.
+const FRONTIER: usize = 40;
 
 /// The conflicts one obligation may take when the caller says nothing.
 pub const CONFLICTS: i32 = PAIR_CONFLICTS;
@@ -134,6 +157,11 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
         map.refine = Refine::Sat;
         attribute(&models, &sigs, &classes, &inv, &mut map)?;
         rep.causes = map.causes;
+        let nets = [golden, revised].map(|n| register_nets(n, lib));
+        let alone = alone(&models, &classes);
+        rep.alone = (alone.iter().filter(|r| r.0 == 0).count(), alone.iter().filter(|r| r.0 == 1).count());
+        rep.frontier = frontier(&models, &nets, &alone, &candidates);
+        rep.apart = first_apart(&models, &nets, &alone, &stim)?;
     }
     rep.verdict = if rep.unproved.values().any(Option::is_some) {
         Verdict::Different
@@ -289,6 +317,9 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
         latches: (latches[0], latches[1]),
         undecided: Vec::new(),
         causes: Vec::new(),
+        frontier: Vec::new(),
+        apart: Vec::new(),
+        alone: (0, 0),
         rounds: 0,
         sat: SatEffort::default(),
         reset_inputs: Vec::new(),
@@ -342,6 +373,65 @@ fn seen_to_differ(models: &[&Model], stim: &Stimulus, unproved: &mut BTreeMap<St
         });
     }
     Ok(())
+}
+
+/// The registers whose class holds none of the other design (a constant counts as shared), those
+/// that read the fewest such registers first: with 0 the difference is in their own logic, or in
+/// something true of the reachable states that the classes do not say.
+fn frontier(models: &[&Model], net: &[HashMap<String, String>; 2], alone: &[RegId], candidates: &[Vec<RegId>]) -> Vec<Stop> {
+    let had: BTreeSet<RegId> = candidates.iter().filter(|c| of_both(c)).flatten().copied().collect();
+    let states: BTreeSet<(usize, String)> = alone.iter().map(|&(m, k)| (m, state_net(&models[m].regs[k].instance))).collect();
+    let mut stops: Vec<Stop> = alone
+        .iter()
+        .map(|&(m, k)| {
+            let i = &models[m].regs[k].instance;
+            let own = state_net(i);
+            let reads_alone = super::states_read(models[m], k).into_iter().filter(|s| *s != own && states.contains(&(m, s.clone()))).count();
+            Stop { reads_alone, revised: m == 1, net: net[m].get(i).unwrap_or(i).clone(), had_candidate: had.contains(&(m, k)) }
+        })
+        .collect();
+    stops.sort();
+    stops.truncate(FRONTIER);
+    stops
+}
+
+/// Same-named registers of `alone` whose defined values differ in simulation, earliest first.
+fn first_apart(models: &[&Model], net: &[HashMap<String, String>; 2], alone: &[RegId], stim: &Stimulus) -> Result<Vec<(String, Seen)>, String> {
+    let named = |m: usize| -> BTreeMap<&str, usize> {
+        alone.iter().filter(|r| r.0 == m).filter_map(|&(_, k)| Some((net[m].get(&models[m].regs[k].instance)?.as_str(), k))).collect()
+    };
+    let (g, r) = (named(0), named(1));
+    let none = vec![BTreeSet::new(); models.len()];
+    let (raw, _) = simulate_defined(models, stim, &none)?;
+    let mut out: Vec<(String, Seen)> = g
+        .iter()
+        .filter_map(|(n, &a)| {
+            let ((va, ka), (vb, kb)) = (&raw[0][a], &raw[1][*r.get(n)?]);
+            (0..va.len()).find_map(|c| {
+                let d = (va[c] ^ vb[c]) & ka[c] & kb[c];
+                (d != 0).then(|| (n.to_string(), Seen { cycle: c, golden: va[c] >> d.trailing_zeros() & 1 == 1 }))
+            })
+        })
+        .collect();
+    out.sort_by_key(|x| x.1.cycle);
+    out.truncate(FRONTIER);
+    Ok(out)
+}
+
+fn of_both(cl: &[RegId]) -> bool {
+    cl.iter().any(|r| r.0 == 0) && cl.iter().any(|r| r.0 == 1)
+}
+
+/// The registers whose class holds none of the other design and is not the constant's.
+fn alone(models: &[&Model], classes: &[Vec<RegId>]) -> Vec<RegId> {
+    let is_const = |cl: &[RegId]| models[cl[0].0].constant == Some(cl[0].1);
+    classes.iter().filter(|c| !of_both(c) && !is_const(c)).flatten().filter(|r| !added(models[r.0], r.1)).copied().collect()
+}
+
+/// Each instance's first output net: a register is known by it, as synthesis renames instances.
+fn register_nets(nl: &Netlist, lib: &Lib) -> HashMap<String, String> {
+    let out = |i: &crate::netlist::Inst| i.conns.iter().position(|(p, _)| lib.cells.get(&i.cell).and_then(|c| c.pins.get(p)).is_some_and(|p| p.direction == crate::liberty::Dir::Out));
+    nl.insts.iter().filter_map(|i| out(i).map(|k| (i.name.clone(), i.conns[k].1.clone()))).collect()
 }
 
 fn undriven_of(m: &Model) -> Vec<RegName> {
