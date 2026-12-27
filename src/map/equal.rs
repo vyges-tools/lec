@@ -17,7 +17,16 @@
 //!
 //! 🔑 Several clocks, and both edges, are no obstacle: only registers on the same edge of the same
 //! clock may share a class ([`super::split_by_clock`]), and the induction then holds for a tick of
-//! any one clock. A clock made by the design itself (a divider's output) is refused as in `map`.
+//! any one clock.
+//!
+//! 3. **A clock the design makes itself** (a divider, a delay line, a switch between two clocks) is
+//!    a net like an output: it joins the classes as a register that nothing reads. Two registers on
+//!    made clocks may share a class only while their clocks do ([`name_made_clocks`]); when a round
+//!    of the proof tells two clocks apart, the registers behind them are told apart and it runs
+//!    again. The clocks being equal functions of equal states and inputs, their edges come at the
+//!    same moment. ⚠️ Of ideal gates: a glitch on such a clock is not seen here (`vyges-cdc
+//!    structure` lists the cells to look at).
+//! 4. **A latch** is state that follows its input while open; only latches may share a class.
 //!
 //! Clear and preset act in the model at the clock's edge. So that a register cleared at once is
 //! never called equal to one that waits for its clock, the clear and the preset of every class's
@@ -28,9 +37,9 @@
 //! designs' defined values apart, and NOT PROVED otherwise.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::sat::{refine_sat, RoundSolver, PAIR_CONFLICTS};
+use super::sat::{refine_sat_with, RoundSolver, PAIR_CONFLICTS};
 use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate_defined, simulate_freeing_stuck_enables, split_by_clock, Model, Naming, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
-use crate::lec::{Cone, Design, Gate, Logic, Op, Src};
+use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
 
@@ -71,7 +80,10 @@ pub struct EqualReport {
     pub registers: (usize, usize),
     /// Registers proved constant after reset, per design.
     pub constant: (usize, usize),
+    /// The inputs that clock registers, and how many clocks the golden design makes itself.
     pub clocks: BTreeSet<String>,
+    pub made_clocks: usize,
+    pub latches: (usize, usize),
     /// Registers a proof gave up on (`--conflicts`).
     pub undecided: Vec<RegName>,
     /// Where the difference starts ([`attribute`]), when something is not proved.
@@ -89,22 +101,33 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
     if lib.cells.is_empty() {
         return Err("no cells in the Liberty".into());
     }
+    let revised = &one_bit_ports(golden, revised);
     let (g, r) = (Design::any_edge_model(golden, lib), Design::any_edge_model(revised, lib));
-    let models = [with_outputs(&g, Side::Golden)?, with_outputs(&r, Side::Revised)?];
-    let models: Vec<&Model> = models.iter().collect();
+    let mut owned = [with_outputs(&g, Side::Golden)?, with_outputs(&r, Side::Revised)?];
+    let made: Vec<Vec<super::Clock>> = owned.iter().map(|m| m.clock.clone()).collect();
     let stim = Stimulus::of(&[&g, &r]).with(holds);
-    let (sigs, _) = simulate_freeing_stuck_enables(&models, &stim)?;
-    let (classes, inv) = candidate_classes(&models, &sigs);
-    let mut classes = split_by_clock(&models, classes);
+    let (sigs, _) = simulate_freeing_stuck_enables(&[&owned[0], &owned[1]], &stim)?;
+    let (mut classes, inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
     let candidates = classes.clone();
-    let mut sat = SatEffort::default();
-    let (rounds, undecided) = refine_sat(&models, &mut classes, &inv, conflicts, &mut sat)?;
+    let (mut sat, mut rounds) = (SatEffort::default(), 0);
+    let undecided = loop {
+        name_made_clocks(&mut owned, &made, &classes, &inv);
+        let models = [&owned[0], &owned[1]];
+        classes = split_by_clock(&models, classes);
+        let (n, undecided) = refine_sat_with(&models, &mut classes, &inv, conflicts, true, &mut sat)?;
+        rounds += n;
+        if !name_made_clocks(&mut owned, &made, &classes, &inv) {
+            break undecided;
+        }
+    };
+    let models: Vec<&Model> = owned.iter().collect();
     let resets = unequal_resets(&models, &classes, &inv, conflicts)?;
     let mut rep = outputs(&models, &classes, &inv);
     let (undriven, cut) = (models.iter().flat_map(|m| undriven_of(m)).collect::<Vec<_>>(), models.iter().flat_map(|m| cut_read(m)).collect::<Vec<_>>());
     if !rep.unproved.is_empty() {
         // a value that nothing gives is no evidence: with a free net there is nothing to see
-        if undriven.is_empty() && cut.is_empty() {
+        // and the simulation ticks every register at once, which is not how made clocks and latches go
+        if undriven.is_empty() && cut.is_empty() && rep.made_clocks == 0 && rep.latches == (0, 0) {
             seen_to_differ(&models, &stim, &mut rep.unproved)?;
         }
         let mut map = report(&models, &candidates, &classes, &inv, &undecided, rounds);
@@ -130,6 +153,7 @@ fn with_outputs(d: &Design, side: Side) -> Result<Model, String> {
     let outs: Vec<String> = d.netlist().outputs.to_vec();
     let extra = |inst: &str| if inst.is_empty() { outs.clone() } else { vec![format!("{inst} <CLR>"), format!("{inst} <PRE>")] };
     let finish = |c: &mut Cone| {
+        let made: BTreeSet<String> = c.clock_of.iter().filter(|k| k.0.ends_with(MADE)).map(|k| k.0.clone()).collect();
         let mut add = |at: usize, name: String, clock: (&str, bool), from: Src| {
             c.gates.push(Gate { out: next_net(&name), logic: Logic::Prim(Op::Buf), pins: vec!["A".into()], ins: vec![from] });
             c.regs.insert(at, name);
@@ -138,6 +162,10 @@ fn with_outputs(d: &Design, side: Side) -> Result<Model, String> {
         // first, so that it heads its class
         if side == Side::Golden {
             add(0, ZERO.into(), (NO_CLOCK, true), Src::Const(false));
+        }
+        for k in made {
+            let net = k.trim_end_matches(MADE).to_string();
+            add(usize::from(side == Side::Golden), k, (NO_CLOCK, false), Src::Net(net));
         }
         for o in &outs {
             add(usize::from(side == Side::Golden), format!("{o}{OUTPUT}"), (NO_CLOCK, false), Src::Net(o.clone()));
@@ -148,6 +176,66 @@ fn with_outputs(d: &Design, side: Side) -> Result<Model, String> {
     Ok(m)
 }
 
+/// Each register on a made clock gets the CLASS of that clock's net for its clock, so that the same
+/// clock has one name in both designs; `made` are the clocks as the models had them. True when a
+/// name changed: the proof told two clocks of one name apart (or none was named yet).
+///
+/// Class numbers move from round to round, so a clock is named after its class's first member.
+fn name_made_clocks(models: &mut [Model; 2], made: &[Vec<super::Clock>], classes: &[Vec<RegId>], inv: &super::Polarity) -> bool {
+    let mut name: HashMap<(usize, String), (String, bool)> = HashMap::new();
+    for cl in classes {
+        let h = cl[0];
+        for &(m, k) in cl {
+            let i = &models[m].regs[k].instance;
+            if i.ends_with(MADE) {
+                name.insert((m, i.clone()), (format!("made {} {}", h.0, h.1), inv[m][k]));
+            }
+        }
+    }
+    let mut changed = false;
+    for (m, was) in made.iter().enumerate() {
+        for (k, c) in was.iter().enumerate() {
+            let Some((net, falls)) = c.as_ref().filter(|c| c.0.ends_with(MADE)) else { continue };
+            let Some((n, inverted)) = name.get(&(m, net.clone())) else { continue };
+            let now = Some((n.clone(), falls ^ inverted));
+            changed |= models[m].clock[k] != now;
+            models[m].clock[k] = now;
+        }
+    }
+    changed
+}
+
+/// The revised design with its one-bit ports named as the golden one names them: a vector of one
+/// bit is `x` to one front end and `x[0]` to another.
+fn one_bit_ports(golden: &Netlist, revised: &Netlist) -> Netlist {
+    let ports = |n: &Netlist| n.inputs.iter().chain(&n.outputs).cloned().collect::<BTreeSet<String>>();
+    let (g, r) = (ports(golden), ports(revised));
+    let to: BTreeMap<String, String> = r
+        .iter()
+        .filter(|p| !g.contains(*p))
+        .filter_map(|p| {
+            let t = p.strip_suffix("[0]").map_or_else(|| format!("{p}[0]"), str::to_string);
+            (g.contains(&t) && !r.contains(&t)).then(|| (p.clone(), t))
+        })
+        .collect();
+    let mut n = revised.clone();
+    if to.is_empty() {
+        return n;
+    }
+    let nets: BTreeSet<&str> = revised.insts.iter().flat_map(|i| i.conns.iter().map(|(_, n)| n.as_str())).collect();
+    let to: BTreeMap<String, String> = to.into_iter().filter(|(_, t)| !nets.contains(t.as_str())).collect();
+    let set = |x: &mut String| {
+        if let Some(t) = to.get(x.as_str()) {
+            x.clone_from(t);
+        }
+    };
+    n.inputs.iter_mut().chain(n.outputs.iter_mut()).for_each(set);
+    n.insts.iter_mut().flat_map(|i| i.conns.iter_mut().map(|(_, net)| net)).for_each(set);
+    n.aliases.iter_mut().flat_map(|(a, b)| [a, b]).for_each(set);
+    n.constants.iter_mut().map(|(c, _)| c).for_each(set);
+    n
+}
+
 fn added(m: &Model, k: usize) -> bool {
     m.clock[k].as_ref().is_some_and(|c| c.0 == NO_CLOCK)
 }
@@ -156,17 +244,21 @@ fn added(m: &Model, k: usize) -> bool {
 fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> EqualReport {
     let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
     let mut at: [HashMap<&str, (usize, bool)>; 2] = [HashMap::new(), HashMap::new()];
-    let (mut registers, mut constant) = ([0; 2], [0; 2]);
+    let (mut registers, mut constant, mut latches, mut made_clocks) = ([0; 2], [0; 2], [0; 2], 0);
     let mut clocks = BTreeSet::new();
     for (m, model) in models.iter().enumerate() {
         for (k, r) in model.regs.iter().enumerate() {
-            let class = class_of[m][&super::state_net(&r.instance)];
+            let class = class_of[m][&state_net(&r.instance)];
             if let Some(o) = r.instance.strip_suffix(OUTPUT) {
                 at[m].insert(o, class);
+            } else if r.instance.ends_with(MADE) {
+                made_clocks += usize::from(m == 0);
+            } else if model.clock[k].as_ref().is_some_and(|c| c.0 == LATCH) {
+                latches[m] += 1;
             } else if !added(model, k) {
                 registers[m] += 1;
                 constant[m] += usize::from(class.0 == CONST);
-                clocks.extend(model.clock[k].iter().map(|(c, falls)| if *falls { format!("{c} (falling)") } else { c.clone() }));
+                clocks.extend(model.clock[k].iter().filter(|(c, _)| !c.starts_with("made ")).map(|(c, falls)| if *falls { format!("{c} (falling)") } else { c.clone() }));
             }
         }
     }
@@ -193,6 +285,8 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
         registers: (registers[0], registers[1]),
         constant: (constant[0], constant[1]),
         clocks,
+        made_clocks,
+        latches: (latches[0], latches[1]),
         undecided: Vec::new(),
         causes: Vec::new(),
         rounds: 0,
@@ -205,11 +299,12 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
 /// one of the two stores the complement. A constant needs none: whatever sets it, sets it to that.
 fn unequal_resets(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity, conflicts: i32) -> Result<Vec<(String, String)>, String> {
     let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
-    let mut solver = RoundSolver::new(models.len(), conflicts);
+    let mut solver = RoundSolver::with(models.len(), conflicts, true);
     let mut bad = Vec::new();
     for cl in classes {
         let h = cl[0];
-        if added(models[h.0], h.1) {
+        // a latch's clear and preset are in what it holds and shows, at every moment
+        if added(models[h.0], h.1) || models[h.0].clock[h.1].as_ref().is_some_and(|c| c.0 == LATCH) {
             continue;
         }
         let name = |r: RegId| models[r.0].regs[r.1].instance.as_str();

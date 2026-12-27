@@ -89,17 +89,14 @@ fn a_register_stored_inverted_is_equal() {
     assert_eq!(r.verdict, Verdict::Equal, "{r:?}");
 }
 
-/// ⛔ Nothing is equal by a free net: an undriven net of one name in both designs, or a latch.
+/// ⛔ Nothing is equal by a free net: an undriven net of one name in both designs.
 #[test]
-fn an_undriven_net_or_a_latch_is_never_equal() {
+fn an_undriven_net_is_never_equal() {
     let r = run("clk,a", "wire f;\nAND2 g(.A(a),.B(f),.Y(y));", "wire f;\nAND2 g(.A(a),.B(f),.Y(y));");
     assert_eq!((r.verdict, r.undriven.len()), (Verdict::NotProved, 2), "{r:?}");
     // and none is seen to differ by one: the simulation's value for it is made up
     let r = run("clk,a", "wire f;\nAND2 g(.A(a),.B(f),.Y(y));", "wire f;\nOR2 g(.A(a),.B(f),.Y(y));");
     assert_eq!((r.verdict, &r.unproved["y"]), (Verdict::NotProved, &None), "{r:?}");
-    let l = "LAT l(.G(clk),.D(a),.Q(y));";
-    let r = run("clk,a", l, l);
-    assert_eq!((r.verdict, r.cut.len()), (Verdict::NotProved, 2), "{r:?}");
 }
 
 /// An output one design lacks is no proof, however equal the rest.
@@ -108,4 +105,48 @@ fn an_output_on_one_side_only_is_not_proved() {
     let nl = |p: &str| crate::netlist::parse(&format!("module t(a,y{p});\ninput a; output y{p};\nBUF u(.A(a),.Y(y));\nendmodule\n")).unwrap();
     let r = equal(&nl(",z"), &nl(""), &lib(), &SimHolds::default(), CONFLICTS).unwrap();
     assert_eq!((r.verdict, r.proved, r.only_golden.as_slice()), (Verdict::NotProved, 1, &["z".to_string()][..]), "{r:?}");
+}
+
+/// A latch is state that follows its input while open: kept under another name it is the same, open
+/// on the other phase or replaced by a register it is not.
+#[test]
+fn a_latch_is_compared_as_a_latch() {
+    let l = "LAT l(.G(clk),.D(a),.Q(y));";
+    let r = run("clk,a", l, "wire n,q;\nBUF b(.A(a),.Y(n));\nLAT other(.G(clk),.D(n),.Q(q));\nBUF o(.A(q),.Y(y));");
+    assert_eq!((r.verdict, r.latches), (Verdict::Equal, (1, 1)), "{r:?}");
+    assert_eq!(run("clk,a", l, "LATN l(.G(clk),.D(a),.Q(y));").verdict, Verdict::NotProved);
+    assert_eq!(run("clk,a", l, "DFF l(.CK(clk),.D(a),.Q(y));").verdict, Verdict::NotProved);
+}
+
+/// A divided clock: the register behind it is the same only when the divider is.
+#[test]
+fn a_clock_the_design_makes_is_proved_the_same() {
+    let g = |div: &str, by: &str| format!("wire h,n,{by}q;\nINV i(.A(h),.Y(n));\n{div}\nDFR r(.CK(h),.RESET_B(rn),.D(d),.Q(q));\nBUF u(.A(q),.Y(y));");
+    let half = "DFR h2(.CK(clk),.RESET_B(rn),.D(n),.Q(h));";
+    let r = run("clk,rn,d,en", &g(half, ""), &g("wire m;\nBUF b(.A(n),.Y(m));\nDFR other(.CK(clk),.RESET_B(rn),.D(m),.Q(h));", ""));
+    assert_eq!((r.verdict, r.made_clocks), (Verdict::Equal, 1), "{r:?}");
+    // the divider stopped by an input: the register loads the same value, at other times
+    let r = run("clk,rn,d,en", &g(half, ""), &g("XOR2 x(.A(h),.B(en),.Y(m));\nDFR h2(.CK(clk),.RESET_B(rn),.D(m),.Q(h));", "m,"));
+    assert_eq!(r.verdict, Verdict::NotProved, "{r:?}");
+}
+
+/// ⛔ Two made clocks that swap places are two clocks: `p` on one, `q` on the other.
+#[test]
+fn registers_do_not_change_places_between_made_clocks() {
+    let g = |a: &str, b: &str| format!("wire ca,cb,p,q;\nAND2 g1(.A(clk),.B(ea),.Y(ca));\nAND2 g2(.A(clk),.B(eb),.Y(cb));\nDFF r1(.CK({a}),.D(d),.Q(p));\nDFF r2(.CK({b}),.D(d),.Q(q));\nXOR2 x(.A(p),.B(sel),.Y(m));\nAND2 o(.A(m),.B(q),.Y(y));");
+    assert_eq!(run("clk,ea,eb,d,sel", &g("ca", "cb"), &g("ca", "cb")).verdict, Verdict::Equal);
+    let r = run("clk,ea,eb,d,sel", &g("ca", "cb"), &g("cb", "ca"));
+    assert_eq!(r.verdict, Verdict::NotProved, "{r:?}");
+}
+
+/// A vector of one bit is `y` to one front end and `y[0]` to another.
+#[test]
+fn a_one_bit_vector_is_its_only_bit() {
+    let nl = |s: &str| crate::netlist::parse(s).unwrap();
+    let a = nl("module t(a,y);\ninput a; output y;\nBUF u(.A(a),.Y(y));\nendmodule\n");
+    let b = nl("module t(a,y);\ninput [0:0] a; output [0:0] y;\nBUF u(.A(a[0]),.Y(y[0]));\nendmodule\n");
+    for (g, r) in [(&a, &b), (&b, &a)] {
+        let r = equal(g, r, &lib(), &SimHolds::default(), CONFLICTS).unwrap();
+        assert_eq!((r.verdict, r.proved), (Verdict::Equal, 1), "{r:?}");
+    }
 }

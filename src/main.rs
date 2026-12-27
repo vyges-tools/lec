@@ -68,7 +68,7 @@ commands:
                    the combinational check applies; a step that renames registers needs `map`.
   equal            the outputs of two netlists proved the same from reset on, whatever became of
                    the registers: renamed, merged, folded away when constant, stored inverted.
-                   Several clocks and both edges; a generated clock is refused. EQUAL, DIFFERENT
+                   Several clocks, both edges, clocks the design makes itself, latches. EQUAL, DIFFERENT
                    (seen in simulation, with the cycle) or NOT PROVED (needs the `sat` feature)
   prove            property: each --never NET stays 0 on every input sequence from the all-zero
                    register state; --bound N checks cycles 0..N only (needs --features abc)
@@ -970,7 +970,16 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         eq::Verdict::NotProved => ("NOT PROVED ✗", "LEC-NOT-PROVED", Severity::Warn),
     };
     let total = rep.proved + rep.unproved.len();
-    let head = format!("{} of {total} output(s) proved; {} and {} register(s), {} and {} of them constant; {} clock(s)", rep.proved, rep.registers.0, rep.registers.1, rep.constant.0, rep.constant.1, rep.clocks.len());
+    let head = format!("{} of {total} output(s) proved; {} and {} register(s), {} and {} of them constant; {} clock(s){}{}",
+        rep.proved,
+        rep.registers.0,
+        rep.registers.1,
+        rep.constant.0,
+        rep.constant.1,
+        rep.clocks.len(),
+        if rep.made_clocks > 0 { format!(" and {} the design makes itself", rep.made_clocks) } else { String::new() },
+        if rep.latches != (0, 0) { format!("; {} and {} latch(es)", rep.latches.0, rep.latches.1) } else { String::new() }
+    );
     vyges_events::emit(&Event::new("vyges-lec", sev, format!("{word} {head}")).with_code(code));
     let regs = |v: &[RegName]| v.iter().map(|x| format!("{} {}", if x.side == Side::Golden { "golden" } else { "revised" }, x.name)).collect::<Vec<_>>();
     let pairs = |v: &[(String, String)]| v.iter().map(|(a, b)| format!("{a} ~ {b}")).collect::<Vec<_>>();
@@ -990,7 +999,7 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         let rows: Vec<String> = lists.iter().map(|(k, v)| format!("  \"{k}\": {},\n", list(v))).collect();
         let resets: Vec<String> = rep.reset_inputs.iter().map(|(n, v)| format!("{}: {}", json_str(n), u8::from(*v))).collect();
         format!(
-            "{{\n  \"verdict\": \"{}\",\n  \"equal\": {},\n  \"proved\": {},\n  \"unproved\": {{{}}},\n  \"golden_registers\": {},\n  \"revised_registers\": {},\n  \"golden_constant\": {},\n  \"revised_constant\": {},\n{}  \"reset_inputs\": {{{}}},\n  \"rounds\": {}\n}}\n",
+            "{{\n  \"verdict\": \"{}\",\n  \"equal\": {},\n  \"proved\": {},\n  \"unproved\": {{{}}},\n  \"golden_registers\": {},\n  \"revised_registers\": {},\n  \"golden_constant\": {},\n  \"revised_constant\": {},\n  \"made_clocks\": {},\n{}  \"reset_inputs\": {{{}}},\n  \"rounds\": {}\n}}\n",
             match rep.verdict {
                 eq::Verdict::Equal => "equal",
                 eq::Verdict::Different => "different",
@@ -1003,6 +1012,7 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
             rep.registers.1,
             rep.constant.0,
             rep.constant.1,
+            rep.made_clocks,
             rows.concat(),
             resets.join(", "),
             rep.rounds

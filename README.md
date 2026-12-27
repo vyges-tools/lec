@@ -128,11 +128,14 @@ vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
   read as that constant, in both designs, and each output is a member of the classes, so it is
   proved like a register.
 - **Several clocks and both edges.** Only registers on the same edge of the same clock may be held
-  equal, so the proof holds for a tick of any one of them. A clock the design makes itself (a
-  divider's output) is refused.
+  equal, so the proof holds for a tick of any one of them.
+- **A clock the design makes itself** (a divider, a delay line, a switch between two clocks) is
+  proved the same in both designs like an output. The gates are ideal: a glitch on such a clock is
+  not seen here.
+- **Latches** are state that follows its input while open.
 - Clear and preset are compared as functions of their own: a register cleared at once is not the
   same as one that waits for its clock.
-- **EQUAL**: every output proved, none missing on either side, no net left undriven, no latch or
+- **EQUAL**: every output proved, none missing on either side, no net left undriven, no
   memory read. **DIFFERENT**: a simulation from undefined registers shows both values and they
   differ; the report names the output, the cycle and the register where it starts. **NOT PROVED**:
   neither. With `--fail-on-diff`: 0, 3, 4.

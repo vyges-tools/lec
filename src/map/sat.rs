@@ -36,6 +36,11 @@ pub const PAIR_CONFLICTS: i32 = 1000;
 /// Stage 4 by SAT: the fixed point ([`self`]); returns the rounds and the undecided registers, as
 /// [`super::refine_within`] does. Thin sequencer, one stage per line.
 pub(crate) fn refine_sat(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: &Polarity, limit: i32, effort: &mut SatEffort) -> Result<(usize, Vec<RegId>), String> {
+    refine_sat_with(models, classes, inv, limit, false, effort)
+}
+
+/// [`refine_sat`] with the solver's cleanup off when `plain` ([`RoundSolver::with`]).
+pub(crate) fn refine_sat_with(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: &Polarity, limit: i32, plain: bool, effort: &mut SatEffort) -> Result<(usize, Vec<RegId>), String> {
     let readers = super::readers_of(models);
     let sim: Vec<Compiled> = models.iter().map(|m| Compiled::of(m)).collect::<Result<_, _>>()?;
     let mut undecided: Vec<RegId> = Vec::new();
@@ -45,7 +50,7 @@ pub(crate) fn refine_sat(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: 
         rounds += 1;
         let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
         let active = super::active_classes(models, classes, &readers, seeds.as_deref());
-        let split = sat_round(models, &sim, classes, &active, &class_of, limit, &mut undecided, effort)?;
+        let split = sat_round(models, &sim, classes, &active, &class_of, (limit, plain), &mut undecided, effort)?;
         if split.is_empty() {
             return Ok((rounds, undecided));
         }
@@ -57,8 +62,8 @@ pub(crate) fn refine_sat(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: 
 /// one solver and one set of counter-examples for the round. Returns every member of a class
 /// that split, the next round's seeds.
 #[allow(clippy::too_many_arguments)]
-fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>, active: &[bool], class_of: &[ClassOf], limit: i32, undecided: &mut Vec<RegId>, effort: &mut SatEffort) -> Result<Vec<RegId>, String> {
-    let mut rs = RoundSolver::new(models.len(), limit);
+fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>, active: &[bool], class_of: &[ClassOf], (limit, plain): (i32, bool), undecided: &mut Vec<RegId>, effort: &mut SatEffort) -> Result<Vec<RegId>, String> {
+    let mut rs = RoundSolver::with(models.len(), limit, plain);
     let mut sims = Signatures::new(models);
     let mut next: Vec<Vec<RegId>> = Vec::with_capacity(classes.len());
     let mut split = Vec::new();
@@ -444,6 +449,9 @@ pub(crate) struct RoundSolver<'m> {
     /// per model: each net's literal this round
     lit: Vec<FxHashMap<&'m str, i32>>,
     limit: i32,
+    /// CaDiCaL without its cleanup between two calls (`plain`): over a round's many small
+    /// obligations it cost more than it saved
+    plain: bool,
     /// obligations since the solver was last recycled
     calls: usize,
 }
@@ -468,13 +476,18 @@ fn needs_recycle(vars: i32, calls: usize) -> bool {
 
 impl<'m> RoundSolver<'m> {
     pub(crate) fn new(models: usize, limit: i32) -> RoundSolver<'m> {
-        RoundSolver { cnf: Cnf::new(), sent: 0, sat: cadical::Solver::new(), vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, calls: 0 }
+        RoundSolver::with(models, limit, false)
+    }
+
+    pub(crate) fn with(models: usize, limit: i32, plain: bool) -> RoundSolver<'m> {
+        let sat = if plain { cadical::Solver::with_config("plain").unwrap_or_else(|_| cadical::Solver::new()) } else { cadical::Solver::new() };
+        RoundSolver { cnf: Cnf::new(), sent: 0, sat, vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, plain, calls: 0 }
     }
 
     /// A fresh solver and CNF, every literal forgotten (ABC `Cec_ManSatSolverRecycle`): the next
     /// obligation encodes its cones again.
     fn recycle(&mut self) {
-        *self = RoundSolver::new(self.lit.len(), self.limit);
+        *self = RoundSolver::with(self.lit.len(), self.limit, self.plain);
     }
 
     /// One obligation: `h` and `m` load different values (each complemented when inverted in its
