@@ -58,6 +58,15 @@ pub(crate) fn refine_sat_with(models: &[&Model], classes: &mut Vec<Vec<RegId>>, 
     }
 }
 
+/// The first round of [`refine_sat_with`] alone: what the proof tells apart while every candidate
+/// is still taken for equal.
+pub(crate) fn refine_once(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: &Polarity, limit: i32) -> Result<(), String> {
+    let sim: Vec<Compiled> = models.iter().map(|m| Compiled::of(m)).collect::<Result<_, _>>()?;
+    let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
+    let active = vec![true; classes.len()];
+    sat_round(models, &sim, classes, &active, &class_of, (limit, true), &mut Vec::new(), &mut SatEffort::default()).map(|_| ())
+}
+
 /// One round: each active class split by [`split_class`] under the round's classes `class_of`,
 /// one solver and one set of counter-examples for the round. Returns every member of a class
 /// that split, the next round's seeds.

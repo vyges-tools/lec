@@ -37,8 +37,8 @@
 //! designs' defined values apart, and NOT PROVED otherwise.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::sat::{refine_sat_with, RoundSolver, PAIR_CONFLICTS};
-use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate_defined, simulate_freeing_stuck_enables, split_by_clock, Model, Naming, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
+use super::sat::{refine_once, refine_sat_with, RoundSolver, PAIR_CONFLICTS};
+use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate_defined, simulate_freeing_stuck_enables, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
 use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
@@ -107,6 +107,13 @@ pub struct EqualReport {
     /// defined values in simulation, the earliest first: net, cycle, golden value. A name only
     /// points here; nothing is decided by it.
     pub apart: Vec<(String, Seen)>,
+    /// Registers that drive a net of ONE name and look the same in simulation, but load different
+    /// values in some state where every such pair is equal: the root of what the proof loses. The
+    /// state may be one that is never reached.
+    pub first_split: Vec<String>,
+    /// Registers that drive a net of ONE name and are no candidates for each other: simulation gave
+    /// them different values, or left one of them undefined. What reads them cannot be proved.
+    pub never_paired: Vec<String>,
     pub alone: (usize, usize),
     pub rounds: usize,
     pub sat: SatEffort,
@@ -162,6 +169,7 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
         rep.alone = (alone.iter().filter(|r| r.0 == 0).count(), alone.iter().filter(|r| r.0 == 1).count());
         rep.frontier = frontier(&models, &nets, &alone, &candidates);
         rep.apart = first_apart(&models, &nets, &alone, &stim)?;
+        (rep.first_split, rep.never_paired) = first_split(&models, &nets, &split_by_clock(&[models[0], models[1]], candidates), &inv, conflicts)?;
     }
     rep.verdict = if rep.unproved.values().any(Option::is_some) {
         Verdict::Different
@@ -319,6 +327,8 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
         causes: Vec::new(),
         frontier: Vec::new(),
         apart: Vec::new(),
+        first_split: Vec::new(),
+        never_paired: Vec::new(),
         alone: (0, 0),
         rounds: 0,
         sat: SatEffort::default(),
@@ -416,6 +426,22 @@ fn first_apart(models: &[&Model], net: &[HashMap<String, String>; 2], alone: &[R
     out.sort_by_key(|x| x.1.cycle);
     out.truncate(FRONTIER);
     Ok(out)
+}
+
+/// [`EqualReport::first_split`].
+fn first_split(models: &[&Model], net: &[HashMap<String, String>; 2], candidates: &[Vec<RegId>], inv: &Polarity, conflicts: i32) -> Result<(Vec<String>, Vec<String>), String> {
+    let place = |classes: &[Vec<RegId>]| -> HashMap<RegId, usize> { classes.iter().enumerate().flat_map(|(c, cl)| cl.iter().map(move |&r| (r, c))).collect() };
+    let named = |m: usize| -> BTreeMap<&str, RegId> { models[m].regs.iter().enumerate().filter_map(|(k, r)| Some((net[m].get(&r.instance)?.as_str(), (m, k)))).collect() };
+    let (g, r, seen) = (named(0), named(1), place(candidates));
+    let (pairs, never): (Vec<_>, Vec<_>) = g.iter().filter_map(|(n, &a)| Some((*n, a, *r.get(n)?))).partition(|(_, a, b)| seen[a] == seen[b]);
+    let mut classes: Vec<Vec<RegId>> = pairs.iter().map(|&(_, a, b)| vec![a, b]).collect();
+    let paired = place(&classes);
+    // a register without a namesake (arrays are named in more than one way) stays with all that looks like it
+    classes.extend(candidates.iter().map(|c| c.iter().filter(|r| !paired.contains_key(r)).copied().collect::<Vec<_>>()).filter(|c| !c.is_empty()));
+    refine_once(models, &mut classes, inv, conflicts)?;
+    let after = place(&classes);
+    let names = |v: Vec<&(&str, RegId, RegId)>| v.iter().map(|x| x.0.to_string()).take(FRONTIER).collect();
+    Ok((names(pairs.iter().filter(|(_, a, b)| after[a] != after[b]).collect()), names(never.iter().collect())))
 }
 
 fn of_both(cl: &[RegId]) -> bool {

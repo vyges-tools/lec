@@ -40,6 +40,17 @@ fn a_wrong_gate_is_seen_and_its_register_named() {
     assert_eq!(r.frontier.iter().map(|s| (s.reads_alone, s.revised, s.net.as_str())).collect::<Vec<_>>(), [(0, false, "y"), (0, true, "y")]);
 }
 
+/// 🔑 `first_split` names the root of a proof that comes apart: `a` and `b` are never both 1 from
+/// reset on, so `m` and what follows it never differ in a run; with every register taken
+/// for equal to the one of its name, only `m` loads two values; `y`, which loads it, does not.
+#[test]
+fn the_first_split_names_the_root() {
+    let g = |x: &str| format!("wire a,b,n,p,i,m;\nINV v(.A(d),.Y(n));\nDFR ra(.CK(clk),.RESET_B(rn),.D(d),.Q(a));\nAND2 e(.A(n),.B(c),.Y(i));\nDFR rb(.CK(clk),.RESET_B(rn),.D(i),.Q(b));\n\
+        AND2 w(.A(a),.B(b),.Y(p));\n{x}\nDFR ry(.CK(clk),.RESET_B(rn),.D(m),.Q(y));");
+    let r = run("clk,rn,c,d", &g("wire o; OR2 u(.A(p),.B(a),.Y(o)); DFR rm(.CK(clk),.RESET_B(rn),.D(o),.Q(m));"), &g("wire o; XOR2 u(.A(p),.B(a),.Y(o)); DFR rm(.CK(clk),.RESET_B(rn),.D(o),.Q(m));"));
+    assert_eq!((r.verdict, r.first_split.as_slice()), (Verdict::NotProved, &["m".to_string()][..]), "{r:?}");
+}
+
 /// ⛔ A difference no simulated run reaches is never called equal: here it takes 1024 enabled
 /// cycles.
 #[test]

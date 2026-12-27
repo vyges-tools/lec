@@ -985,8 +985,10 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
     let pairs = |v: &[(String, String)]| v.iter().map(|(a, b)| format!("{a} ~ {b}")).collect::<Vec<_>>();
     let stops: Vec<String> = rep.frontier.iter().map(|s| format!("{} {}: reads {} without a partner{}", if s.revised { "revised" } else { "golden" }, s.net, s.reads_alone, if s.had_candidate { ", told apart by the proof" } else { ", told apart in simulation" })).collect();
     let apart: Vec<String> = rep.apart.iter().map(|(n, s)| format!("{n}: cycle {}, golden {}, revised {}", s.cycle, u8::from(s.golden), u8::from(!s.golden))).collect();
-    let lists: [(&str, Vec<String>); 10] = [
+    let lists: [(&str, Vec<String>); 12] = [
         ("apart", apart),
+        ("first_split", rep.first_split.clone()),
+        ("never_paired", rep.never_paired.clone()),
         ("stops_at", stops),
         ("only_golden", rep.only_golden.clone()),
         ("only_revised", rep.only_revised.clone()),
