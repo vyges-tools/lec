@@ -1006,6 +1006,50 @@ fn next_keys(models: &[&Model], members: &[RegId], class_of: &[ClassOf], limit: 
     Ok(chunked_keys(members.len(), limit, &mut build)?.0)
 }
 
+/// `h` and `m` load the same next value, by the BDDs of both in one manager of `limit` nodes; `false`
+/// when they do not or the manager is full.
+///
+/// 🔑 The variables are numbered as a depth-first walk from `h`'s next value meets them, not in the
+/// netlist's order: two codes of 128 bits joined at the end are then finished one after the other,
+/// some 512 nodes to a level. In netlist order their inputs alternate, and a level has to hold every
+/// pair of the two codes' 512 states: 2^24 nodes were not enough.
+#[cfg(feature = "sat")]
+fn same_by_bdd(models: &[&Model], h: RegId, m: RegId, class_of: &[ClassOf], limit: usize) -> Result<bool, String> {
+    let model = models[h.0];
+    let mut names: FxHashMap<String, u32> = FxHashMap::default();
+    let mut met: FxHashSet<&str> = FxHashSet::default();
+    let top = next_net(&model.regs[h.1].instance);
+    let mut stack: Vec<&str> = vec![top.as_str()];
+    while let Some(n) = stack.pop() {
+        if !met.insert(n) {
+            continue;
+        }
+        if let Some(&g) = model.gate.get(n) {
+            // the first input is walked first
+            stack.extend(model.cone.gates[g].ins.iter().rev().filter_map(|s| if let Src::Net(x) = s { Some(x.as_str()) } else { None }));
+            continue;
+        }
+        let name = match class_of[h.0].get(n) {
+            Some((c, _)) if model.state.contains(n) => format!("class {c}"),
+            _ => model.cone.free.get(n).cloned().unwrap_or_else(|| n.to_string()),
+        };
+        let next = names.len() as u32;
+        names.entry(name).or_insert(next);
+    }
+    let mut bdd = Bdd::with_limit(limit);
+    let mut var = |bdd: &mut Bdd, name: &str| -> u32 {
+        let next = names.len() as u32;
+        let k = *names.entry(name.to_string()).or_insert(next);
+        bdd.var(k)
+    };
+    let a = member_next(models, h, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
+    if a.is_none() {
+        return Ok(false);
+    }
+    let b = member_next(models, m, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
+    Ok(!bdd.exhausted() && a == b)
+}
+
 /// Register `r`'s next-state function, its state read as its class's variable and complemented
 /// when it is inverted in its class, built into `bdd` reusing `built` ([`next_state_bdds`]).
 fn member_next<'m>(

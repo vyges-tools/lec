@@ -534,8 +534,7 @@ impl<'m> RoundSolver<'m> {
         if !matches!(first, Ok(Outcome::GaveUp)) {
             return first;
         }
-        let k = super::next_keys(models, &[h, m], class_of, BDD_NODES)?;
-        if matches!((&k[0], &k[1]), (Some(a), Some(b)) if a == b) {
+        if super::same_by_bdd(models, h, m, class_of, BDD_NODES)? {
             effort.bdd_proved += 1;
             return Ok(Outcome::Unsat);
         }
