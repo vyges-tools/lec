@@ -136,8 +136,9 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
     let mut owned = [with_outputs(&g, Side::Golden)?, with_outputs(&r, Side::Revised)?];
     let made: Vec<Vec<super::Clock>> = owned.iter().map(|m| m.clock.clone()).collect();
     let stim = Stimulus::of(&[&g, &r]).with(holds);
-    let (sigs, _) = simulate_freeing_stuck_enables(&[&owned[0], &owned[1]], &stim)?;
-    let (mut classes, inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
+    let (sigs, freed) = simulate_freeing_stuck_enables(&[&owned[0], &owned[1]], &stim)?;
+    let (mut classes, mut inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
+    join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
     let candidates = classes.clone();
     let (mut sat, mut rounds) = (SatEffort::default(), 0);
     let undecided = loop {
@@ -382,6 +383,47 @@ fn seen_to_differ(models: &[&Model], stim: &Stimulus, unproved: &mut BTreeMap<St
             (d != 0).then(|| Seen { cycle: c - 1, golden: va[c] >> d.trailing_zeros() & 1 == 1 })
         });
     }
+    Ok(())
+}
+
+/// Two registers of one name, each in a class without the other design, become candidates for each
+/// other when their defined values never contradict (or always do: one stores the complement).
+///
+/// 🔑 A signature also says WHERE a register is undefined, and that depends on how its logic is
+/// grouped: a choice between `a` and `a ^ x` with `x` undefined is `a` in one form when the choice
+/// falls on `a`, and undefined in another. A register behind a corrected read, loaded from others
+/// that have no reset, was equal and never compared. The proof still decides.
+fn join_namesakes(models: &[&Model], net: &[HashMap<String, String>; 2], classes: &mut Vec<Vec<RegId>>, inv: &mut Polarity, stim: &Stimulus, freed: &[BTreeSet<String>]) -> Result<(), String> {
+    let named = |m: usize| -> BTreeMap<&str, RegId> { models[m].regs.iter().enumerate().map(|(k, r)| (net[m].get(&r.instance).unwrap_or(&r.instance).as_str(), (m, k))).collect() };
+    let (g, r) = (named(0), named(1));
+    let mut at: HashMap<RegId, usize> = classes.iter().enumerate().flat_map(|(c, cl)| cl.iter().map(move |&r| (r, c))).collect();
+    let mut pairs: Vec<(RegId, RegId)> = g.iter().filter_map(|(n, &a)| Some((a, *r.get(n)?))).collect();
+    pairs.retain(|(a, b)| !of_both(&classes[at[a]]) && !of_both(&classes[at[b]]));
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let (raw, _) = simulate_defined(models, stim, freed)?;
+    for (a, b) in pairs {
+        let (ca, cb) = (at[&a], at[&b]);
+        if of_both(&classes[ca]) || of_both(&classes[cb]) {
+            continue; // joined by an earlier pair
+        }
+        let ((va, ka), (vb, kb)) = (&raw[0][a.1], &raw[1][b.1]);
+        // the first cycle is the undefined start
+        let seen = |x: u64| (1..va.len()).any(|c| (va[c] ^ vb[c] ^ x) & ka[c] & kb[c] != 0);
+        let complement = match (seen(0), seen(!0)) {
+            (false, _) => false,
+            (true, false) => true,
+            (true, true) => continue,
+        };
+        let moved = std::mem::take(&mut classes[cb]);
+        if (inv[0][a.1] ^ inv[1][b.1]) != complement {
+            moved.iter().for_each(|&(m, k)| inv[m][k] ^= true);
+        }
+        at.extend(moved.iter().map(|&x| (x, ca)));
+        classes[ca].extend(moved);
+    }
+    classes.retain(|c| !c.is_empty());
     Ok(())
 }
 

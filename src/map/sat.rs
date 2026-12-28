@@ -33,6 +33,11 @@ use crate::lec::{next_net, state_net, Logic, Op, Src};
 /// (2026-11-19: `rvv_backend_alu_unit_0` maps 363 at 1000, 352 at 100).
 pub const PAIR_CONFLICTS: i32 = 1000;
 
+/// Nodes the two functions of one obligation may take together ([`RoundSolver::decide`]): more than
+/// [`super::BDD_LIMIT`], as few obligations come to it and the manager is dropped after each. "More than one
+/// bit wrong" over two codes of 128 bits needs several million.
+const BDD_NODES: usize = 1 << 24;
+
 /// Stage 4 by SAT: the fixed point ([`self`]); returns the rounds and the undecided registers, as
 /// [`super::refine_within`] does. Thin sequencer, one stage per line.
 pub(crate) fn refine_sat(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv: &Polarity, limit: i32, effort: &mut SatEffort) -> Result<(usize, Vec<RegId>), String> {
@@ -529,7 +534,7 @@ impl<'m> RoundSolver<'m> {
         if !matches!(first, Ok(Outcome::GaveUp)) {
             return first;
         }
-        let k = super::next_keys(models, &[h, m], class_of, super::BDD_LIMIT)?;
+        let k = super::next_keys(models, &[h, m], class_of, BDD_NODES)?;
         if matches!((&k[0], &k[1]), (Some(a), Some(b)) if a == b) {
             effort.bdd_proved += 1;
             return Ok(Outcome::Unsat);

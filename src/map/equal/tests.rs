@@ -189,3 +189,38 @@ fn a_long_sum_grouped_otherwise_is_proved() {
     let r = run(&ports, &format!("{regs}{}", sum((0..N).map(|i| format!("q{i}")).collect(), true)), &format!("{regs}{}", sum(q(N - 1), false)));
     assert_eq!(r.verdict, Verdict::Different, "{r:?}");
 }
+
+/// 🔑 A register loaded through a choice between `a` and `a ^ q`, `q` without reset: grouped one way
+/// it is defined a cycle earlier than the other way. Two of one name are compared all the same; a
+/// wrong one is seen to differ.
+#[test]
+fn a_register_undefined_for_longer_is_still_compared() {
+    // golden: s ? a ^ q : a; revised: a ^ (s & q)
+    let g = "wire q,x,n,p,o,r;\nDFF f(.CK(clk),.D(b),.Q(q));\nXOR2 h(.A(a),.B(q),.Y(x));\nAND2 p1(.A(s),.B(x),.Y(p));\nINV i(.A(s),.Y(n));\nAND2 p2(.A(n),.B(a),.Y(o));\nXOR2 m(.A(p),.B(o),.Y(r));\nDFF v(.CK(clk),.D(r),.Q(y));";
+    let r = |op: &str| format!("wire q,x,e,r;\nDFF f(.CK(clk),.D(b),.Q(q));\nXOR2 h(.A(a),.B(q),.Y(x));\n{op} k(.A(x),.B(s),.Y(e));\nwire n,o;\nINV i(.A(s),.Y(n));\nAND2 l(.A(a),.B(n),.Y(o));\nwire t,w;\nXOR2 c1(.A(e),.B(q),.Y(t));\nXOR2 c2(.A(t),.B(q),.Y(w));\nOR2 m(.A(w),.B(o),.Y(r));\nDFF v(.CK(clk),.D(r),.Q(y));");
+    let e = run("clk,a,b,s", g, &r("AND2"));
+    assert_eq!(e.verdict, Verdict::Equal, "{e:?}");
+    assert_eq!(run("clk,a,b,s", g, &r("OR2")).verdict, Verdict::Different);
+}
+
+/// [`join_namesakes`] on its own: classes parted by where they are undefined come together, with the
+/// polarity the values show, and registers whose values contradict stay apart.
+#[test]
+fn namesakes_join_unless_their_values_contradict() {
+    let l = lib();
+    let nl = |b: &str| crate::netlist::parse(&format!("module t(clk,a,b,y,z,w);\ninput clk,a,b; output y,z,w;\n{b}\nendmodule\n")).unwrap();
+    let g = nl("wire n;\nINV i(.A(a),.Y(n));\nDFF p(.CK(clk),.D(a),.Q(y));\nDFF q(.CK(clk),.D(a),.Q(z));\nDFF s(.CK(clk),.D(a),.Q(w));");
+    let r = nl("wire n;\nINV i(.A(a),.Y(n));\nDFF p(.CK(clk),.D(a),.Q(y));\nDFF q(.CK(clk),.D(n),.Q(z));\nDFF s(.CK(clk),.D(b),.Q(w));");
+    let (dg, dr) = (Design::any_edge_model(&g, &l), Design::any_edge_model(&r, &l));
+    let m = [with_outputs(&dg, Side::Golden).unwrap(), with_outputs(&dr, Side::Revised).unwrap()];
+    let nets = [&g, &r].map(|n| register_nets(n, &l));
+    let of = |k: usize, i: &str| (k, m[k].regs.iter().position(|x| x.instance == i).unwrap());
+    // every register a class of its own, as if told apart by where it is undefined
+    let mut classes: Vec<Vec<RegId>> = (0..2).flat_map(|k| (0..m[k].regs.len()).map(move |i| (k, i)).collect::<Vec<_>>()).map(|x| vec![x]).collect();
+    let mut inv: Polarity = m.iter().map(|x| vec![false; x.regs.len()]).collect();
+    join_namesakes(&[&m[0], &m[1]], &nets, &mut classes, &mut inv, &Stimulus::of(&[&dg, &dr]), &[BTreeSet::new(), BTreeSet::new()]).unwrap();
+    let together = |i: &str| classes.iter().any(|c| c.contains(&of(0, i)) && c.contains(&of(1, i)));
+    assert_eq!((together("p"), together("q"), together("s")), (true, true, false));
+    let turned = |i: &str| inv[0][of(0, i).1] ^ inv[1][of(1, i).1];
+    assert_eq!((turned("p"), turned("q")), (false, true));
+}
