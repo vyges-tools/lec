@@ -163,3 +163,29 @@ fn a_one_bit_vector_is_its_only_bit() {
         assert_eq!((r.verdict, r.proved), (Verdict::Equal, 1), "{r:?}");
     }
 }
+
+/// 🔑 A parity over 48 registers, summed in a chain and in another order as a tree: the solver gives
+/// up on it, the decision diagrams prove it. With one input left out it is not equal.
+#[test]
+fn a_long_sum_grouped_otherwise_is_proved() {
+    const N: usize = 48;
+    let ins: Vec<String> = (0..N).map(|i| format!("a{i}")).collect();
+    let regs: String = (0..N).map(|i| format!("wire q{i};\nDFF r{i}(.CK(clk),.D(a{i}),.Q(q{i}));\n")).collect();
+    let sum = |mut l: Vec<String>, chain: bool| {
+        let (mut g, mut k) = (String::new(), 0);
+        while l.len() > 1 {
+            let (a, b) = (l.remove(0), l.remove(0));
+            g += &format!("wire x{k};\nXOR2 g{k}(.A({a}),.B({b}),.Y(x{k}));\n");
+            if chain { l.insert(0, format!("x{k}")) } else { l.push(format!("x{k}")) }
+            k += 1;
+        }
+        format!("{g}DFF s(.CK(clk),.D({}),.Q(y));", l[0])
+    };
+    let q = |n: usize| (0..n).map(|i| format!("q{}", i * 29 % N)).collect::<Vec<_>>();
+    let ports = format!("clk,{}", ins.join(","));
+    let r = run(&ports, &format!("{regs}{}", sum((0..N).map(|i| format!("q{i}")).collect(), true)), &format!("{regs}{}", sum(q(N), false)));
+    assert_eq!(r.verdict, Verdict::Equal, "{:?}", r.sat);
+    assert!(r.sat.bdd_proved > 0, "the solver did it alone: {:?}", r.sat);
+    let r = run(&ports, &format!("{regs}{}", sum((0..N).map(|i| format!("q{i}")).collect(), true)), &format!("{regs}{}", sum(q(N - 1), false)));
+    assert_eq!(r.verdict, Verdict::Different, "{r:?}");
+}

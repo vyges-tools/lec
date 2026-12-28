@@ -1042,7 +1042,7 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         if rep.alone != (0, 0) {
             s += &format!("  {} and {} register(s) without a partner\n", rep.alone.0, rep.alone.1);
         }
-        s + &format!("  proof       {} round(s), {} proved, {} structural, {} disproved, {} given up\n", rep.rounds, rep.sat.proved, rep.sat.structural, rep.sat.disproved, rep.sat.gave_up)
+        s + &format!("  proof       {} round(s), {} proved, {} structural, {} disproved, {} given up; {} by decision diagrams\n", rep.rounds, rep.sat.proved, rep.sat.structural, rep.sat.disproved, rep.sat.gave_up, rep.sat.bdd_proved)
     };
     match opt(args, "-o") {
         Some(p) => std::fs::write(&p, &text).unwrap_or_else(|e| die(&format!("{p}: {e}"))),

@@ -123,7 +123,7 @@ fn split_class<'m>(
             if closed[p] || !super::may_share(models, head, r) || !sims.same(head, r) {
                 continue;
             }
-            match rs.prove(models, head, r, class_of)? {
+            match rs.decide(models, head, r, class_of, effort)? {
                 Outcome::Structural => {
                     effort.structural += 1;
                     home = Some(Some(p));
@@ -509,6 +509,32 @@ impl<'m> RoundSolver<'m> {
         let a = next_lit(&mut self.cnf, &mut self.vars, &mut self.lit[h.0], models[h.0], h, &class_of[h.0])?;
         let b = next_lit(&mut self.cnf, &mut self.vars, &mut self.lit[m.0], models[m.0], m, &class_of[m.0])?;
         self.differ(a, b)
+    }
+
+    /// [`Self::prove`], and for `equal` (`plain`) in three steps: the solver for a short while, then
+    /// both functions as BDDs, then the solver up to its limit.
+    ///
+    /// 🔑 A sum over many bits (a parity, an error-correcting code) grouped otherwise by synthesis is
+    /// what a SAT solver is worst at and a BDD best: a checksum over 128 bits was given up at 100,000
+    /// conflicts, and is a few hundred nodes. ⛔ The BDDs only ever prove: they read the constant's
+    /// class as any other, so two that differ may still be equal, which the solver then decides.
+    fn decide(&mut self, models: &[&'m Model], h: RegId, m: RegId, class_of: &[ClassOf], effort: &mut SatEffort) -> Result<Outcome, String> {
+        let limit = self.limit;
+        if !self.plain || limit < 0 {
+            return self.prove(models, h, m, class_of);
+        }
+        self.limit = limit.min(PAIR_CONFLICTS);
+        let first = self.prove(models, h, m, class_of);
+        self.limit = limit;
+        if !matches!(first, Ok(Outcome::GaveUp)) {
+            return first;
+        }
+        let k = super::next_keys(models, &[h, m], class_of, super::BDD_LIMIT)?;
+        if matches!((&k[0], &k[1]), (Some(a), Some(b)) if a == b) {
+            effort.bdd_proved += 1;
+            return Ok(Outcome::Unsat);
+        }
+        if limit > PAIR_CONFLICTS { self.prove(models, h, m, class_of) } else { first }
     }
 
     /// Two nets of the cones (a model and a net each) carry the same value under `class_of`:

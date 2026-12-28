@@ -130,6 +130,8 @@ pub struct SatEffort {
     /// `--refine both`: classes the BDD keys re-checked, and members over the BDD budget.
     pub bdd_checked: usize,
     pub bdd_unchecked: usize,
+    /// `equal`: of the obligations proved, those the solver had given up on and BDDs proved.
+    pub bdd_proved: usize,
 }
 
 /// Unmatched golden x revised register pairs [`attribute`] compares by simulation at most.
