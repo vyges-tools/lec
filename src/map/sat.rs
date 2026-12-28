@@ -25,6 +25,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use vyges_loom::liberty_func::Func;
 
+mod sweep;
+
 use super::{class_index, ClassOf, Key, Model, Polarity, RegId, SatEffort};
 use crate::lec::{next_net, state_net, Logic, Op, Src};
 
@@ -81,14 +83,33 @@ pub(crate) fn refine_once(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv:
 fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>, active: &[bool], class_of: &[ClassOf], (limit, plain): (i32, bool), undecided: &mut Vec<RegId>, effort: &mut SatEffort) -> Result<Vec<RegId>, String> {
     let mut rs = RoundSolver::with(models.len(), limit, plain);
     let mut sims = Signatures::new(models);
+    let mut parts_of: Vec<Option<Vec<Vec<RegId>>>> = vec![None; classes.len()];
+    // for `equal` the classes with an obligation the solver does not settle quickly wait until all
+    // others are done: what those proved is then known to it ([`RoundSolver::differ`])
+    for quick in if plain { vec![true, false] } else { vec![false] } {
+        rs.quick = quick;
+        for (k, (cl, &act)) in classes.iter().zip(active).enumerate() {
+            if parts_of[k].is_some() {
+                continue;
+            }
+            if cl.len() < 2 || !act {
+                parts_of[k] = Some(vec![cl.clone()]);
+                continue;
+            }
+            let before = (undecided.len(), *effort);
+            let parts = split_class(models, sim, cl, class_of, &mut rs, &mut sims, undecided, effort)?;
+            if quick && undecided.len() > before.0 {
+                undecided.truncate(before.0);
+                *effort = before.1;
+                continue;
+            }
+            parts_of[k] = Some(parts);
+        }
+    }
     let mut next: Vec<Vec<RegId>> = Vec::with_capacity(classes.len());
     let mut split = Vec::new();
-    for (cl, &act) in classes.iter().zip(active) {
-        if cl.len() < 2 || !act {
-            next.push(cl.clone());
-            continue;
-        }
-        let parts = split_class(models, sim, cl, class_of, &mut rs, &mut sims, undecided, effort)?;
+    for (cl, parts) in classes.iter().zip(parts_of) {
+        let parts = parts.unwrap_or_else(|| vec![cl.clone()]);
         if parts.len() > 1 {
             split.extend(cl.iter().copied());
         }
@@ -124,13 +145,13 @@ fn split_class<'m>(
     // a part whose head an obligation over the limit was posed against
     let mut unsure: Vec<bool> = Vec::new();
     for &r in cl {
-        let mut home = None;
+        let (mut home, mut lost) = (None, false);
         for (p, part) in parts.iter().enumerate() {
             let head = part[0];
             if closed[p] || !super::may_share(models, head, r) || !sims.same(head, r) {
                 continue;
             }
-            match rs.decide(models, head, r, class_of, effort)? {
+            match rs.decide(models, sim, head, r, class_of, effort)? {
                 Outcome::Structural => {
                     effort.structural += 1;
                     home = Some(Some(p));
@@ -149,12 +170,20 @@ fn split_class<'m>(
                 Outcome::GaveUp => {
                     effort.gave_up += 1;
                     unsure[p] = true;
-                    home = Some(None);
+                    lost = true;
+                    // 🔑 for `equal` only this partner is ruled out: the solver also gives up on two that
+                    // differ, and the register's own partner may be the head of a later part
+                    if !rs.plain {
+                        home = Some(None);
+                    }
                 }
             }
             if home.is_some() {
                 break;
             }
+        }
+        if home.is_none() && lost {
+            home = Some(None);
         }
         match home {
             Some(Some(p)) => parts[p].push(r),
@@ -375,6 +404,40 @@ fn run(prog: &[Ins], x: &[u64], stack: &mut Vec<u64>) -> u64 {
     stack.pop().unwrap_or(0)
 }
 
+/// Every gate's value, and every register's next value, with the variables' words from `word`; a
+/// state reads its class's value.
+fn evaluate(model: &Model, cs: &Compiled, co: &ClassOf, word: &dyn Fn(&Var) -> u64) -> (Vec<u64>, Vec<u64>) {
+    let c = &model.cone;
+    let state: Vec<u64> = cs
+        .states
+        .iter()
+        .map(|n| {
+            let (ci, neg) = co.get(n.as_str()).copied().unwrap_or((usize::MAX, false));
+            let w = if ci == super::CONST { 0 } else { word(&Var::Class(ci)) };
+            if neg { !w } else { w }
+        })
+        .collect();
+    let free: Vec<u64> = cs.frees.iter().map(|v| word(&Var::Input(v.clone()))).collect();
+    let mut val: Vec<u64> = Vec::with_capacity(c.gates.len());
+    let mut x: Vec<u64> = Vec::new();
+    let mut stack: Vec<u64> = Vec::new();
+    let read = |i: In, val: &[u64]| -> u64 {
+        match i {
+            In::Const(v) => if v { !0 } else { 0 },
+            In::Gate(g) => val[g],
+            In::State(s) => state[s],
+            In::Free(f) => free[f],
+        }
+    };
+    for g in 0..c.gates.len() {
+        x.clear();
+        x.extend(cs.ins[g].iter().map(|&i| read(i, &val)));
+        val.push(run(&cs.prog[g], &x, &mut stack));
+    }
+    let next = cs.next.iter().map(|&i| read(i, &val)).collect();
+    (val, next)
+}
+
 /// Every model evaluated under the pending counter-examples (one per bit; a name one does not
 /// assign reads 0), states read as the ROUND's class values, and each register's next value
 /// (complemented when inverted in its class) appended to its signature.
@@ -394,36 +457,9 @@ fn resimulate_counter_examples(models: &[&Model], sim: &[Compiled], class_of: &[
     let word = |v: &Var| -> u64 { words.get(v).copied().unwrap_or(0) };
     let mask = if pending.len() == 64 { !0 } else { (1u64 << pending.len()) - 1 };
     for (mi, model) in models.iter().enumerate() {
-        let (c, cs) = (&model.cone, &sim[mi]);
-        let co = &class_of[mi];
-        let state: Vec<u64> = cs
-            .states
-            .iter()
-            .map(|n| {
-                let (ci, neg) = co.get(n.as_str()).copied().unwrap_or((usize::MAX, false));
-                let w = if ci == super::CONST { 0 } else { word(&Var::Class(ci)) };
-                if neg { !w } else { w }
-            })
-            .collect();
-        let free: Vec<u64> = cs.frees.iter().map(|v| word(&Var::Input(v.clone()))).collect();
-        let mut val: Vec<u64> = Vec::with_capacity(c.gates.len());
-        let mut x: Vec<u64> = Vec::new();
-        let mut stack: Vec<u64> = Vec::new();
-        let read = |i: In, val: &[u64]| -> u64 {
-            match i {
-                In::Const(v) => if v { !0 } else { 0 },
-                In::Gate(g) => val[g],
-                In::State(s) => state[s],
-                In::Free(f) => free[f],
-            }
-        };
-        for g in 0..c.gates.len() {
-            x.clear();
-            x.extend(cs.ins[g].iter().map(|&i| read(i, &val)));
-            val.push(run(&cs.prog[g], &x, &mut stack));
-        }
-        for k in 0..model.regs.len() {
-            let w = read(cs.next[k], &val);
+        let (cs, co) = (&sim[mi], &class_of[mi]);
+        let next = evaluate(model, cs, co, &word).1;
+        for (k, w) in next.into_iter().enumerate() {
             let neg = co.get(cs.reg_state[k].as_str()).is_some_and(|x| x.1);
             sims.words[mi][k].push((if neg { !w } else { w }) & mask);
         }
@@ -468,6 +504,10 @@ pub(crate) struct RoundSolver<'m> {
     /// CaDiCaL without its cleanup between two calls (`plain`): over a round's many small
     /// obligations it cost more than it saved
     plain: bool,
+    /// give up after the first short try ([`Self::decide`])
+    quick: bool,
+    /// the round's inner nets proved equal so far ([`sweep`]), from the first obligation that needs it
+    sweep: Option<sweep::Sweep<'m>>,
     /// obligations since the solver was last recycled
     calls: usize,
 }
@@ -497,13 +537,13 @@ impl<'m> RoundSolver<'m> {
 
     pub(crate) fn with(models: usize, limit: i32, plain: bool) -> RoundSolver<'m> {
         let sat = if plain { cadical::Solver::with_config("plain").unwrap_or_else(|_| cadical::Solver::new()) } else { cadical::Solver::new() };
-        RoundSolver { cnf: Cnf::new(), sent: 0, sat, vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, plain, calls: 0 }
+        RoundSolver { cnf: Cnf::new(), sent: 0, sat, vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, plain, quick: false, sweep: None, calls: 0 }
     }
 
     /// A fresh solver and CNF, every literal forgotten (ABC `Cec_ManSatSolverRecycle`): the next
     /// obligation encodes its cones again.
     fn recycle(&mut self) {
-        *self = RoundSolver::with(self.lit.len(), self.limit, self.plain);
+        *self = RoundSolver { quick: self.quick, sweep: self.sweep.take(), ..RoundSolver::with(self.lit.len(), self.limit, self.plain) };
     }
 
     /// One obligation: `h` and `m` load different values (each complemented when inverted in its
@@ -518,14 +558,15 @@ impl<'m> RoundSolver<'m> {
         self.differ(a, b)
     }
 
-    /// [`Self::prove`], and for `equal` (`plain`) in three steps: the solver for a short while, then
-    /// both functions as BDDs, then the solver up to its limit.
+    /// [`Self::prove`], and for `equal` (`plain`) in steps: the solver for a short while, then again
+    /// with the nets inside made one where they are equal ([`sweep`]), then both functions as BDDs, then
+    /// the solver up to its limit.
     ///
     /// 🔑 A sum over many bits (a parity, an error-correcting code) grouped otherwise by synthesis is
     /// what a SAT solver is worst at and a BDD best: a checksum over 128 bits was given up at 100,000
     /// conflicts, and is a few hundred nodes. ⛔ The BDDs only ever prove: they read the constant's
     /// class as any other, so two that differ may still be equal, which the solver then decides.
-    fn decide(&mut self, models: &[&'m Model], h: RegId, m: RegId, class_of: &[ClassOf], effort: &mut SatEffort) -> Result<Outcome, String> {
+    fn decide(&mut self, models: &[&'m Model], sim: &[Compiled], h: RegId, m: RegId, class_of: &[ClassOf], effort: &mut SatEffort) -> Result<Outcome, String> {
         let limit = self.limit;
         if !self.plain || limit < 0 {
             return self.prove(models, h, m, class_of);
@@ -533,8 +574,14 @@ impl<'m> RoundSolver<'m> {
         self.limit = limit.min(PAIR_CONFLICTS);
         let first = self.prove(models, h, m, class_of);
         self.limit = limit;
-        if !matches!(first, Ok(Outcome::GaveUp)) {
+        if self.quick || !matches!(first, Ok(Outcome::GaveUp)) {
             return first;
+        }
+        let sweep = self.sweep.get_or_insert_with(|| sweep::Sweep::new(models, sim, class_of));
+        let swept = sweep.prove(models, sim, h, m, class_of, limit.min(PAIR_CONFLICTS))?;
+        if !matches!(swept, Outcome::GaveUp) {
+            effort.swept += 1;
+            return Ok(swept);
         }
         let same = match super::same_by_bdd(models, h, m, class_of, BDD_NODES, false)? {
             None => super::same_by_bdd(models, h, m, class_of, BDD_NODES, true)?,
@@ -544,7 +591,10 @@ impl<'m> RoundSolver<'m> {
             effort.bdd_proved += 1;
             return Ok(Outcome::Unsat);
         }
-        if limit > PAIR_CONFLICTS { self.prove(models, h, m, class_of) } else { first }
+        match &mut self.sweep {
+            Some(s) if limit > PAIR_CONFLICTS => s.prove(models, sim, h, m, class_of, limit),
+            _ => first,
+        }
     }
 
     /// Two nets of the cones (a model and a net each) carry the same value under `class_of`:
@@ -571,7 +621,15 @@ impl<'m> RoundSolver<'m> {
         self.sent = self.cnf.clauses.len();
         self.sat.set_limit("conflicts", self.limit).map_err(|e| format!("SAT refinement: {e:?}"))?;
         Ok(match self.sat.solve_with([d]) {
-            Some(false) => Outcome::Unsat,
+            Some(false) => {
+                // 🔑 two nets proved equal stay so for the round: said outright, the next obligation that
+                // reads both (a count of 32 requests built in two ways, behind 32 registers) need not
+                // find it again
+                if self.plain {
+                    self.sat.add_clause([-d]);
+                }
+                Outcome::Unsat
+            }
             Some(true) => Outcome::Sat(self.vars.iter().filter(|(_, &v)| self.sat.value(v).unwrap_or(false)).map(|(name, _)| name.clone()).collect()),
             None => Outcome::GaveUp,
         })

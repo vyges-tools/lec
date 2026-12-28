@@ -10,6 +10,18 @@ fn run(ins: &str, golden: &str, revised: &str) -> EqualReport {
     equal(&nl(golden), &nl(revised), &lib(), &SimHolds::default(), CONFLICTS).unwrap()
 }
 
+/// The register `r` of both proved by decision diagrams alone, every input free.
+fn by_diagrams(ins: &str, golden: &str, revised: &str) -> Option<bool> {
+    let nl = |b: &str| crate::netlist::parse(&format!("module t({ins},y);\ninput {ins}; output y;\n{b}\nendmodule\n")).unwrap();
+    let (g, r, lib) = (nl(golden), nl(revised), lib());
+    let owned = [(&g, Side::Golden), (&r, Side::Revised)].map(|(n, side)| with_outputs(&Design::any_edge_model(n, &lib), side).unwrap());
+    let models = [&owned[0], &owned[1]];
+    let pair = [0, 1].map(|m| (m, models[m].regs.iter().position(|r| r.instance == "r").unwrap()));
+    let class_of = crate::map::class_index(&models, &[pair.to_vec()], &|_| false);
+    let same = |grouped| crate::map::same_by_bdd(&models, pair[0], pair[1], &class_of, 1 << 20, grouped).unwrap();
+    same(false).or_else(|| same(true))
+}
+
 /// 🔑 A register that never leaves its reset value, folded away by synthesis (0 and 1 alike), and
 /// one kept twice: no register map one-to-one, the outputs still proved.
 #[test]
@@ -274,10 +286,97 @@ fn two_codes_side_by_side_are_proved() {
         format!("{g}wire bad;\nOR2 j(.A(ao7),.B(bo7),.Y(bad));\nDFF r(.CK(clk),.D(bad),.Q(y));")
     };
     let ports = format!("clk,{}", ins.join(","));
-    let r = run(&ports, &netlist(false, false, false), &netlist(true, false, false));
-    assert_eq!((r.verdict, r.sat.bdd_proved), (Verdict::Equal, 1), "{:?}", r.sat);
-    let r = run(&ports, &netlist(false, false, true), &netlist(true, false, true));
-    assert_eq!((r.verdict, r.sat.bdd_proved), (Verdict::Equal, 1), "mixed: {:?}", r.sat);
+    for mixed in [false, true] {
+        let (g, r) = (netlist(false, false, mixed), netlist(true, false, mixed));
+        assert_eq!(by_diagrams(&ports, &g, &r), Some(true), "mixed: {mixed}");
+        let r = run(&ports, &g, &r);
+        assert_eq!(r.verdict, Verdict::Equal, "mixed: {mixed}, {:?}", r.sat);
+    }
     let r = run(&ports, &netlist(false, false, false), &netlist(true, true, false));
     assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
+}
+
+/// 🔑 A scheduler's shape: requests that each compare their row with the open row of their bank, a count of
+/// those that match, and a register that reads every match and the count. One netlist picks the
+/// row and compares, the other compares with every row and picks; the adders differ too. As one question it is
+/// over the solver's limit and over the decision diagrams' (every open row is read by every request); net by net it is not.
+/// With one comparison short of a bit it is not equal.
+#[test]
+fn equal_nets_inside_are_proved_first() {
+    const N: usize = 20;
+    const W: usize = 8;
+    let mut ins: Vec<String> = (0..4).flat_map(|b| (0..W).map(move |k| format!("o{b}_{k}"))).collect();
+    ins.extend((0..N).flat_map(|i| (0..W).map(move |k| format!("w{i}_{k}")).chain([format!("s{i}"), format!("t{i}")])));
+    let netlist = |other: bool, short: bool| {
+        let (mut g, mut k) = (String::new(), 0);
+        let mut cell = |kind: &str, pins: &[(&str, &str)]| {
+            k += 1;
+            let pins: String = pins.iter().map(|(p, n)| format!(".{p}({n}),")).collect();
+            g += &format!("wire n{k};\n{kind} u{k}({pins}.Y(n{k}));\n");
+            format!("n{k}")
+        };
+        let mut two = |kind: &str, a: &str, b: &str| cell(kind, &[("A", a), ("B", b)]);
+        let mut hits = Vec::new();
+        for i in 0..N {
+            let bits = if short && i == 7 { W - 1 } else { W };
+            let (s, t) = (format!("s{i}"), format!("t{i}"));
+            // `s ? b : a` out of gates
+            let pick = |two: &mut dyn FnMut(&str, &str, &str) -> String, s: &str, b: &str, a: &str| {
+                let d = two("XOR2", a, b);
+                let d = two("AND2", s, &d);
+                two("XOR2", a, &d)
+            };
+            let differs = |two: &mut dyn FnMut(&str, &str, &str) -> String, row: &dyn Fn(usize) -> String| {
+                (0..bits).map(|k| (row(k), format!("w{i}_{k}"))).fold(String::new(), |p, (r, w)| {
+                    let d = two("XOR2", &r, &w);
+                    if p.is_empty() { d } else { two("OR2", &p, &d) }
+                })
+            };
+            hits.push(if other {
+                let d: Vec<String> = (0..4).map(|b| differs(&mut two, &|k| format!("o{b}_{k}"))).collect();
+                let (x, y) = (pick(&mut two, &s, &d[1], &d[0]), pick(&mut two, &s, &d[3], &d[2]));
+                pick(&mut two, &t, &y, &x)
+            } else {
+                let row: Vec<String> = (0..W)
+                    .map(|k| {
+                        let (x, y) = (pick(&mut two, &s, &format!("o1_{k}"), &format!("o0_{k}")), pick(&mut two, &s, &format!("o3_{k}"), &format!("o2_{k}")));
+                        pick(&mut two, &t, &y, &x)
+                    })
+                    .collect();
+                differs(&mut two, &|k| row[k].clone())
+            });
+        }
+        // the count, one request after the other
+        let mut n: Vec<String> = vec![hits[0].clone()];
+        for h in &hits[1..] {
+            let mut c = h.clone();
+            for b in n.iter_mut() {
+                let (sum, both) = (two("XOR2", b, &c), two("AND2", b, &c));
+                // the carry of a half adder, said otherwise: one of them, and not the sum
+                c = if other {
+                    let any = two("OR2", b, &c);
+                    two("XOR2", &any, &sum)
+                } else {
+                    both
+                };
+                *b = sum;
+            }
+            if n.len() < 5 {
+                n.push(c);
+            }
+        }
+        let many = two("AND2", &n[4], &n[1]);
+        let all = hits.iter().enumerate().fold(String::new(), |p, (i, h)| {
+            // every other one, so that no two requests are alike
+            let d = if i % 2 == 0 { two("XOR2", h, &many) } else { two("AND2", h, &many) };
+            if p.is_empty() { d } else { two("XOR2", &p, &d) }
+        });
+        format!("{g}DFF r(.CK(clk),.D({all}),.Q(y));")
+    };
+    let ports = format!("clk,{}", ins.join(","));
+    assert_eq!(by_diagrams(&ports, &netlist(false, false), &netlist(true, false)), None);
+    let r = run(&ports, &netlist(false, false), &netlist(true, false));
+    assert_eq!((r.verdict, r.sat.swept > 0), (Verdict::Equal, true), "{:?}", r.sat);
+    let r = run(&ports, &netlist(false, false), &netlist(true, true));
+    assert_ne!(r.verdict, Verdict::Equal, "{:?}", r.sat);
 }

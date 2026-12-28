@@ -132,6 +132,8 @@ pub struct SatEffort {
     pub bdd_unchecked: usize,
     /// `equal`: of the obligations proved, those the solver had given up on and BDDs proved.
     pub bdd_proved: usize,
+    /// `equal`: obligations settled only once equal nets inside the two cones were made one.
+    pub swept: usize,
 }
 
 /// Unmatched golden x revised register pairs [`attribute`] compares by simulation at most.
