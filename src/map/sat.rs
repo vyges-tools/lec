@@ -25,6 +25,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use vyges_loom::liberty_func::Func;
 
+mod cut;
 mod sweep;
 
 use super::{class_index, ClassOf, Key, Model, Polarity, RegId, SatEffort};
@@ -560,7 +561,8 @@ impl<'m> RoundSolver<'m> {
 
     /// [`Self::prove`], and for `equal` (`plain`) in steps: the solver for a short while, then again
     /// with the nets inside made one where they are equal ([`sweep`]), then both functions as BDDs, then
-    /// the solver up to its limit.
+    /// the solver told what the nets behind few inputs never are together ([`cut`]), then the solver up
+    /// to its limit.
     ///
     /// 🔑 A sum over many bits (a parity, an error-correcting code) grouped otherwise by synthesis is
     /// what a SAT solver is worst at and a BDD best: a checksum over 128 bits was given up at 100,000
@@ -590,6 +592,15 @@ impl<'m> RoundSolver<'m> {
         if same == Some(true) {
             effort.bdd_proved += 1;
             return Ok(Outcome::Unsat);
+        }
+        if let Some(s) = &mut self.sweep {
+            if s.learn(models, cut::groups(sim, h, m, class_of)) {
+                let swept = s.prove(models, sim, h, m, class_of, limit.min(PAIR_CONFLICTS))?;
+                if !matches!(swept, Outcome::GaveUp) {
+                    effort.swept += 1;
+                    return Ok(swept);
+                }
+            }
         }
         match &mut self.sweep {
             Some(s) if limit > PAIR_CONFLICTS => s.prove(models, sim, h, m, class_of, limit),

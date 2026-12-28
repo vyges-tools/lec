@@ -380,3 +380,116 @@ fn equal_nets_inside_are_proved_first() {
     let r = run(&ports, &netlist(false, false), &netlist(true, true));
     assert_ne!(r.verdict, Verdict::Equal, "{:?}", r.sat);
 }
+
+/// Gates of a test netlist, each with a net of its own.
+#[derive(Default)]
+struct Gates(String, usize);
+
+impl Gates {
+    fn two(&mut self, op: &str, a: &str, b: &str) -> String {
+        self.1 += 1;
+        let k = self.1;
+        self.0 += &format!("wire n{k};\n{op} g{k}(.A({a}),.B({b}),.Y(n{k}));\n");
+        format!("n{k}")
+    }
+
+    /// Rows of `x` added up one by one, each with a carry that ripples; for each bit the two nets
+    /// whose XOR it is, where it is made by one.
+    fn product(&mut self, x: &[String], y: &[String]) -> Vec<(String, Option<(String, String)>)> {
+        let mut sum: Vec<(String, Option<(String, String)>)> = y.iter().map(|y| (self.two("AND2", &x[0], y), None)).collect();
+        for (i, x) in x.iter().enumerate().skip(1) {
+            let mut carry: Option<String> = None;
+            for (j, y) in y.iter().enumerate() {
+                let mut acc = (self.two("AND2", x, y), None);
+                let mut out: Option<String> = None;
+                for t in [sum.get(i + j).map(|s| s.0.clone()), carry.take()].into_iter().flatten() {
+                    let both = self.two("AND2", &acc.0, &t);
+                    acc = (self.two("XOR2", &acc.0, &t), Some((acc.0, t)));
+                    out = Some(match out {
+                        Some(o) => self.two("OR2", &o, &both),
+                        None => both,
+                    });
+                }
+                if i + j < sum.len() {
+                    sum[i + j] = acc;
+                } else {
+                    sum.push(acc);
+                }
+                carry = out;
+            }
+            sum.extend(carry.map(|c| (c, None)));
+        }
+        sum
+    }
+}
+
+const W: usize = 10;
+
+fn factor(f: &str) -> Vec<String> {
+    (0..W).map(|k| format!("{f}{k}")).collect()
+}
+
+/// 🔑 Three products that share their factors, each with its factors exchanged in the other design, and
+/// one bit of each joined behind them: neither the solver nor the diagrams of the whole register prove
+/// it; the nets around the products, with every value of the factors tried, do. With one product
+/// bit exchanged it is not equal.
+#[test]
+fn products_in_front_of_other_logic_are_proved_one_by_one() {
+    let ins = ["a", "b", "c"].iter().flat_map(|f| factor(f)).collect::<Vec<_>>().join(",");
+    let netlist = |swapped: bool, bit: usize| {
+        let mut g = Gates::default();
+        let (a, b, mut c) = (factor("a"), factor("b"), factor("c"));
+        c.reverse();
+        let bits: Vec<String> = [(&a, &b, W), (&b, &c, W), (&c, &a, bit)].iter().map(|(x, y, n)| if swapped { g.product(y, x)[*n].0.clone() } else { g.product(x, y)[*n].0.clone() }).collect();
+        let first = g.two("XOR2", &bits[0], &bits[1]);
+        let all = g.two("XOR2", &first, &bits[2]);
+        format!("{}DFF r(.CK(clk),.D({all}),.Q(y));", g.0)
+    };
+    let ports = format!("clk,{ins}");
+    assert_eq!(by_diagrams(&ports, &netlist(false, W), &netlist(true, W)), None);
+    let r = run(&ports, &netlist(false, W), &netlist(true, W));
+    assert_eq!((r.verdict, r.sat.swept > 0), (Verdict::Equal, true), "{:?}", r.sat);
+    let r = run(&ports, &netlist(false, W), &netlist(true, W + 1));
+    assert_ne!(r.verdict, Verdict::Equal, "{:?}", r.sat);
+}
+
+/// 🔑 A product bit that is a net in one design only: the other has folded its last XOR into the logic
+/// behind it, so no two nets are equal, and only what the two folded nets never are together with
+/// the bit proves it. With the next bit folded in it is not equal.
+#[test]
+fn a_product_bit_folded_into_the_logic_behind_it_is_proved() {
+    let wide: Vec<String> = (0..30).map(|k| format!("w{k}")).collect();
+    let netlist = |folded: Option<usize>| {
+        let mut g = Gates::default();
+        let (a, b) = (factor("a"), factor("b"));
+        let mut c = factor("c");
+        c.reverse();
+        // the same in both, and with the bit too large for a diagram
+        let mut other = wide[1..].iter().fold(wide[0].clone(), |s, w| g.two("XOR2", &s, w));
+        for (x, y) in [(&b, &c), (&c, &a)] {
+            let bit = g.product(x, y)[W].0.clone();
+            other = g.two("XOR2", &other, &bit);
+        }
+        let next = match folded {
+            None => {
+                let bit = g.product(&a, &b)[W].0.clone();
+                g.two("OR2", &bit, &other)
+            }
+            // (x | y | other) & (!(x & y) | other)
+            Some(bit) => {
+                let (x, y) = g.product(&b, &a)[bit].1.clone().unwrap();
+                let (or, both) = (g.two("OR2", &x, &y), g.two("AND2", &x, &y));
+                g.0 += &format!("wire not;\nINV gn(.A({both}),.Y(not));\n");
+                let not = "not".to_string();
+                let (p, q) = (g.two("OR2", &or, &other), g.two("OR2", &not, &other));
+                g.two("AND2", &p, &q)
+            }
+        };
+        format!("{}DFF r(.CK(clk),.D({next}),.Q(y));", g.0)
+    };
+    let ports = format!("clk,{},{},{},{}", factor("a").join(","), factor("b").join(","), factor("c").join(","), wide.join(","));
+    let r = run(&ports, &netlist(None), &netlist(Some(W)));
+    assert_eq!((r.verdict, r.sat.swept > 0), (Verdict::Equal, true), "{:?}", r.sat);
+    let r = run(&ports, &netlist(None), &netlist(Some(W + 1)));
+    assert_ne!(r.verdict, Verdict::Equal, "{:?}", r.sat);
+}

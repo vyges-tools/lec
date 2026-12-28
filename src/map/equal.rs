@@ -141,16 +141,21 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
     join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
     let candidates = classes.clone();
     let (mut sat, mut rounds) = (SatEffort::default(), 0);
-    let undecided = loop {
+    // of every round: what one gave up on stays split in all later ones
+    let mut undecided: Vec<RegId> = Vec::new();
+    loop {
         name_made_clocks(&mut owned, &made, &classes, &inv);
         let models = [&owned[0], &owned[1]];
         classes = split_by_clock(&models, classes);
-        let (n, undecided) = refine_sat_with(&models, &mut classes, &inv, conflicts, true, &mut sat)?;
+        let (n, gave_up) = refine_sat_with(&models, &mut classes, &inv, conflicts, true, &mut sat)?;
         rounds += n;
+        undecided.extend(gave_up);
         if !name_made_clocks(&mut owned, &made, &classes, &inv) {
-            break undecided;
+            break;
         }
-    };
+    }
+    undecided.sort();
+    undecided.dedup();
     let models: Vec<&Model> = owned.iter().collect();
     let resets = unequal_resets(&models, &classes, &inv, conflicts)?;
     let mut rep = outputs(&models, &classes, &inv);

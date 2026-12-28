@@ -144,7 +144,8 @@ vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
   reachable states is missing. `apart` lists registers of one name whose values differ in simulation.
 - `--conflicts N` gives the solver more effort for one obligation (wide comparators, multipliers).
 - What the solver does not settle at once is asked again from the inputs up: nets inside the two cones that
-  carry the same value are proved equal first and made one (SAT sweeping). Decision diagrams come after that.
+  carry the same value are proved equal first and made one (SAT sweeping). Decision diagrams come after that,
+  and last the nets behind at most 28 inputs: every value of those inputs is tried, and what the nets never are together is told to the solver (a product bit folded into the logic behind it).
 - Like `map`, it holds from the state a reset leaves, not from an arbitrary one.
 
 ## Property checking (`prove`)

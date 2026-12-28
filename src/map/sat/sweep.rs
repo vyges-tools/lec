@@ -158,6 +158,21 @@ impl<'m> Sweep<'m> {
         self.differ(a, b, limit)
     }
 
+    /// Values nets never have together ([`super::cut`]), said to the solver for the round; is there any?
+    /// The nets are encoded already: they lie in cones [`Self::prove`] has gone through.
+    pub(super) fn learn(&mut self, models: &[&'m Model], groups: Vec<super::cut::Group>) -> bool {
+        let mut any = false;
+        for g in groups {
+            let lits: Option<Vec<i32>> = g.nets.iter().map(|&(mi, k)| self.lit[mi].get(models[mi].cone.gates[k].out.as_str()).copied()).collect();
+            let Some(lits) = lits else { continue };
+            for code in (0..g.seen.len()).filter(|&c| !g.seen[c]) {
+                self.sat.add_clause(lits.iter().enumerate().map(|(k, &l)| if code >> k & 1 == 1 { -l } else { l }));
+                any = true;
+            }
+        }
+        any
+    }
+
     fn empty(models: usize) -> Sweep<'m> {
         Sweep {
             cnf: Cnf::new(),
