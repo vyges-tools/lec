@@ -35,9 +35,10 @@ pub const PAIR_CONFLICTS: i32 = 1000;
 
 /// Nodes the two functions of one obligation may take together ([`RoundSolver::decide`]): more than
 /// [`super::BDD_LIMIT`], as few obligations come to it and the manager is dropped after each. "More than one
-/// bit wrong" over two codes of 128 bits needs several million.
+/// bit wrong" over two codes of 128 bits did not fit in 2^24 (8 million nodes, the
+/// memo beside them); at 2^25 a run takes under 2 GiB.
 /// (Fewer in the unit tests, so that one that needs more fails at once.)
-const BDD_NODES: usize = if cfg!(test) { 1 << 20 } else { 1 << 24 };
+const BDD_NODES: usize = if cfg!(test) { 1 << 20 } else { 1 << 25 };
 
 /// Stage 4 by SAT: the fixed point ([`self`]); returns the rounds and the undecided registers, as
 /// [`super::refine_within`] does. Thin sequencer, one stage per line.
