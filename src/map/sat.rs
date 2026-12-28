@@ -535,7 +535,11 @@ impl<'m> RoundSolver<'m> {
         if !matches!(first, Ok(Outcome::GaveUp)) {
             return first;
         }
-        if super::same_by_bdd(models, h, m, class_of, BDD_NODES)? {
+        let same = match super::same_by_bdd(models, h, m, class_of, BDD_NODES, false)? {
+            None => super::same_by_bdd(models, h, m, class_of, BDD_NODES, true)?,
+            known => known,
+        };
+        if same == Some(true) {
             effort.bdd_proved += 1;
             return Ok(Outcome::Unsat);
         }

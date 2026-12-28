@@ -1006,19 +1006,48 @@ fn next_keys(models: &[&Model], members: &[RegId], class_of: &[ClassOf], limit: 
     Ok(chunked_keys(members.len(), limit, &mut build)?.0)
 }
 
-/// `h` and `m` load the same next value, by the BDDs of both in one manager of `limit` nodes; `false`
-/// when they do not or the manager is full.
+/// `h` and `m` load the same next value, by the BDDs of both in one manager of `limit` nodes; `None`
+/// when it is full. The variables are numbered by [`walk_order`], then with `grouped` by [`by_part`].
+#[cfg(feature = "sat")]
+fn same_by_bdd(models: &[&Model], h: RegId, m: RegId, class_of: &[ClassOf], limit: usize, grouped: bool) -> Result<Option<bool>, String> {
+    let mut order = walk_order(models[h.0], h.1, &class_of[h.0]);
+    if grouped {
+        order = by_part(models[h.0], h.1, &class_of[h.0], &order);
+    }
+    let mut names: FxHashMap<String, u32> = order.into_iter().zip(0..).collect();
+    let mut bdd = Bdd::with_limit(limit);
+    let mut var = |bdd: &mut Bdd, name: &str| -> u32 {
+        let next = names.len() as u32;
+        let k = *names.entry(name.to_string()).or_insert(next);
+        bdd.var(k)
+    };
+    let a = member_next(models, h, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
+    if a.is_none() {
+        return Ok(None);
+    }
+    let b = member_next(models, m, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
+    Ok((!bdd.exhausted() && b.is_some()).then_some(a == b))
+}
+
+/// What a net that no gate drives is called as a variable: its class, or its free input's name.
+#[cfg(feature = "sat")]
+fn leaf(model: &Model, net: &str, class_of: &ClassOf) -> String {
+    match class_of.get(net) {
+        Some((c, _)) if model.state.contains(net) => format!("class {c}"),
+        _ => model.cone.free.get(net).cloned().unwrap_or_else(|| net.to_string()),
+    }
+}
+
+/// The variables of register `k`'s next value as a depth-first walk from it meets them.
 ///
-/// 🔑 The variables are numbered as a depth-first walk from `h`'s next value meets them, not in the
-/// netlist's order: two codes of 128 bits joined at the end are then finished one after the other,
-/// some 512 nodes to a level. In netlist order their inputs alternate, and a level has to hold every
+/// 🔑 Not in the netlist's order: two codes of 128 bits joined at the end are then finished one after
+/// the other, some 512 nodes to a level. Where their inputs alternate, a level has to hold every
 /// pair of the two codes' 512 states: 2^24 nodes were not enough.
 #[cfg(feature = "sat")]
-fn same_by_bdd(models: &[&Model], h: RegId, m: RegId, class_of: &[ClassOf], limit: usize) -> Result<bool, String> {
-    let model = models[h.0];
-    let mut names: FxHashMap<String, u32> = FxHashMap::default();
-    let mut met: FxHashSet<&str> = FxHashSet::default();
-    let top = next_net(&model.regs[h.1].instance);
+fn walk_order(model: &Model, k: usize, class_of: &ClassOf) -> Vec<String> {
+    let (mut met, mut named): (FxHashSet<&str>, FxHashSet<String>) = Default::default();
+    let mut order = Vec::new();
+    let top = next_net(&model.regs[k].instance);
     let mut stack: Vec<&str> = vec![top.as_str()];
     while let Some(n) = stack.pop() {
         if !met.insert(n) {
@@ -1029,25 +1058,60 @@ fn same_by_bdd(models: &[&Model], h: RegId, m: RegId, class_of: &[ClassOf], limi
             stack.extend(model.cone.gates[g].ins.iter().rev().filter_map(|s| if let Src::Net(x) = s { Some(x.as_str()) } else { None }));
             continue;
         }
-        let name = match class_of[h.0].get(n) {
-            Some((c, _)) if model.state.contains(n) => format!("class {c}"),
-            _ => model.cone.free.get(n).cloned().unwrap_or_else(|| n.to_string()),
-        };
-        let next = names.len() as u32;
-        names.entry(name).or_insert(next);
+        let name = leaf(model, n, class_of);
+        if named.insert(name.clone()) {
+            order.push(name);
+        }
     }
-    let mut bdd = Bdd::with_limit(limit);
-    let mut var = |bdd: &mut Bdd, name: &str| -> u32 {
-        let next = names.len() as u32;
-        let k = *names.entry(name.to_string()).or_insert(next);
-        bdd.var(k)
-    };
-    let a = member_next(models, h, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
-    if a.is_none() {
-        return Ok(false);
+    order
+}
+
+/// `order` with the variables of one part of the logic after those of another.
+///
+/// 🔑 Synthesis joins two codes' results in any order, and a walk from the end then meets both at
+/// once. Sums over one code share variables, those of two codes none: from the first variable on, the
+/// net is taken next of whose variables the largest share is there already (then the one that adds
+/// fewest), so one code is complete before a net that reads both comes to its turn.
+#[cfg(feature = "sat")]
+fn by_part(model: &Model, k: usize, class_of: &ClassOf, order: &[String]) -> Vec<String> {
+    let at: FxHashMap<&str, usize> = order.iter().map(String::as_str).zip(0..).collect();
+    let words = order.len().div_ceil(64);
+    // the gates below, then what each net reads, in cone order
+    let (mut need, mut stack) = (BTreeSet::new(), vec![next_net(&model.regs[k].instance)]);
+    while let Some(n) = stack.pop() {
+        if let Some(&g) = model.gate.get(&n) {
+            if need.insert(g) {
+                stack.extend(model.cone.gates[g].ins.iter().filter_map(|s| if let Src::Net(x) = s { Some(x.clone()) } else { None }));
+            }
+        }
     }
-    let b = member_next(models, m, &mut bdd, &mut var, class_of, &mut FxHashMap::default())?;
-    Ok(!bdd.exhausted() && a == b)
+    let mut reads: FxHashMap<&str, Vec<u64>> = FxHashMap::default();
+    for g in need.iter().map(|&g| &model.cone.gates[g]) {
+        let mut all = vec![0u64; words];
+        for n in g.ins.iter().filter_map(|s| if let Src::Net(x) = s { Some(x.as_str()) } else { None }) {
+            match reads.get(n) {
+                Some(r) => all.iter_mut().zip(r).for_each(|(a, b)| *a |= b),
+                None => {
+                    if let Some(&v) = at.get(leaf(model, n, class_of).as_str()) {
+                        all[v / 64] |= 1 << (v % 64);
+                    }
+                }
+            }
+        }
+        reads.insert(g.out.as_str(), all);
+    }
+    let parts: BTreeSet<&Vec<u64>> = reads.values().collect();
+    let (mut done, mut out) = (vec![0u64; words], Vec::with_capacity(order.len()));
+    while let Some(first) = (0..order.len()).find(|v| done[v / 64] >> (v % 64) & 1 == 0) {
+        let split = |r: &[u64]| r.iter().zip(&done).fold((0usize, 0usize), |(o, n), (a, d)| (o + (a & d).count_ones() as usize, n + (a & !d).count_ones() as usize));
+        // (old, new) of a before that of b: old_a / all_a > old_b / all_b, then fewer new
+        let next = parts.iter().map(|r| (split(r), r)).filter(|((old, new), _)| *old > 0 && *new > 0);
+        let best = next.max_by(|((oa, na), _), ((ob, nb), _)| (oa * (ob + nb)).cmp(&(ob * (oa + na))).then(nb.cmp(na)));
+        let take = best.map_or_else(|| vec![first], |(_, r)| (0..order.len()).filter(|v| (r[v / 64] & !done[v / 64]) >> (v % 64) & 1 == 1).collect());
+        take.iter().for_each(|v| done[v / 64] |= 1 << (v % 64));
+        out.extend(take);
+    }
+    out.into_iter().map(|v| order[v].clone()).collect()
 }
 
 /// Register `r`'s next-state function, its state read as its class's variable and complemented

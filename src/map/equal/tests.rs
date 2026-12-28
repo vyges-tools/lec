@@ -234,7 +234,7 @@ fn two_codes_side_by_side_are_proved() {
     let ins: Vec<String> = (0..K).flat_map(|i| [format!("a{i}"), format!("b{i}")]).collect();
     // a bit's place is 1..=255, spread, so every sum has about half of the bits
     let code = |i: usize| (i * 89 + 77) % 255 + 1;
-    let netlist = |back: bool, short: bool| {
+    let netlist = |back: bool, short: bool, mixed: bool| {
         let (mut g, mut last) = (String::new(), HashMap::<(char, usize), String>::new());
         let order: Vec<usize> = if back { (0..K).rev().collect() } else { (0..K).collect() };
         for i in order {
@@ -251,7 +251,13 @@ fn two_codes_side_by_side_are_proved() {
                 }
             }
         }
+        // joined sum by sum, one of each code in turn: a walk through it meets both codes at once
         for l in ['a', 'b'] {
+            if mixed {
+                let sums = (0..8).flat_map(|s| ['a', 'b'].map(|l| last[&(l, s)].clone())).skip(if l == 'a' { 0 } else { 8 }).take(8);
+                g += &sums.enumerate().fold((String::new(), String::new()), |(g, p), (k, x)| if k == 0 { (g, x) } else { (g + &format!("wire {l}o{k};\nOR2 {l}h{k}(.A({p}),.B({x}),.Y({l}o{k}));\n"), format!("{l}o{k}")) }).0;
+                continue;
+            }
             let mut p = last[&(l, 0)].clone();
             for s in 1..8 {
                 g += &format!("wire {l}o{s};\nOR2 {l}h{s}(.A({p}),.B({}),.Y({l}o{s}));\n", last[&(l, s)]);
@@ -268,8 +274,10 @@ fn two_codes_side_by_side_are_proved() {
         format!("{g}wire bad;\nOR2 j(.A(ao7),.B(bo7),.Y(bad));\nDFF r(.CK(clk),.D(bad),.Q(y));")
     };
     let ports = format!("clk,{}", ins.join(","));
-    let r = run(&ports, &netlist(false, false), &netlist(true, false));
+    let r = run(&ports, &netlist(false, false, false), &netlist(true, false, false));
     assert_eq!((r.verdict, r.sat.bdd_proved), (Verdict::Equal, 1), "{:?}", r.sat);
-    let r = run(&ports, &netlist(false, false), &netlist(true, true));
+    let r = run(&ports, &netlist(false, false, true), &netlist(true, false, true));
+    assert_eq!((r.verdict, r.sat.bdd_proved), (Verdict::Equal, 1), "mixed: {:?}", r.sat);
+    let r = run(&ports, &netlist(false, false, false), &netlist(true, true, false));
     assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
 }
