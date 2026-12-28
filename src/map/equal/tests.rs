@@ -225,21 +225,21 @@ fn namesakes_join_unless_their_values_contradict() {
     assert_eq!((turned("p"), turned("q")), (false, true));
 }
 
-/// 🔑 Two codes checked and joined at the end, their inputs alternating in the netlist: small when one
-/// is walked after the other. Ten sums over 60 bits each, a bit in the sums its number names; the
+/// 🔑 Two codes checked and joined at the end, small when one is walked after the other. Registers
+/// that come first read a partial sum of each in turn, so in the netlist's order the two alternate. Eight sums over 60 bits each, a bit in the sums its number names; the
 /// result is whether either code is wrong.
 #[test]
 fn two_codes_side_by_side_are_proved() {
     const K: usize = 60;
     let ins: Vec<String> = (0..K).flat_map(|i| [format!("a{i}"), format!("b{i}")]).collect();
-    // a bit's place is 1..=1023, spread, so every sum has about half of the bits
-    let code = |i: usize| (i * 389 + 77) % 1023 + 1;
+    // a bit's place is 1..=255, spread, so every sum has about half of the bits
+    let code = |i: usize| (i * 89 + 77) % 255 + 1;
     let netlist = |back: bool, short: bool| {
         let (mut g, mut last) = (String::new(), HashMap::<(char, usize), String>::new());
         let order: Vec<usize> = if back { (0..K).rev().collect() } else { (0..K).collect() };
         for i in order {
             for l in ['a', 'b'] {
-                for s in (0..10).filter(|s| code(i) >> s & 1 == 1 && !(short && (i, *s, l) == (7, code(7).trailing_zeros() as usize, 'b'))) {
+                for s in (0..8).filter(|s| code(i) >> s & 1 == 1 && !(short && (i, *s, l) == (7, code(7).trailing_zeros() as usize, 'b'))) {
                     let next = match last.get(&(l, s)) {
                         None => format!("{l}{i}"),
                         Some(p) => {
@@ -253,12 +253,19 @@ fn two_codes_side_by_side_are_proved() {
         }
         for l in ['a', 'b'] {
             let mut p = last[&(l, 0)].clone();
-            for s in 1..10 {
+            for s in 1..8 {
                 g += &format!("wire {l}o{s};\nOR2 {l}h{s}(.A({p}),.B({}),.Y({l}o{s}));\n", last[&(l, s)]);
                 p = format!("{l}o{s}");
             }
         }
-        format!("{g}wire bad;\nOR2 j(.A(ao9),.B(bo9),.Y(bad));\nDFF r(.CK(clk),.D(bad),.Q(y));")
+        if !back {
+            let both = (0..K).filter_map(|i| {
+                let s = (0..8).find(|s| code(i) >> s & 1 == 1 && g.contains(&format!("wire ax{s}_{i};")))?;
+                Some(format!("wire m{i},w{i};\nXOR2 n{i}(.A(ax{s}_{i}),.B(bx{s}_{i}),.Y(m{i}));\nDFF e{i}(.CK(clk),.D(m{i}),.Q(w{i}));\n"))
+            });
+            g = both.collect::<String>() + &g;
+        }
+        format!("{g}wire bad;\nOR2 j(.A(ao7),.B(bo7),.Y(bad));\nDFF r(.CK(clk),.D(bad),.Q(y));")
     };
     let ports = format!("clk,{}", ins.join(","));
     let r = run(&ports, &netlist(false, false), &netlist(true, false));
