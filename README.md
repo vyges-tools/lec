@@ -133,6 +133,8 @@ vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
   proved the same in both designs like an output. The gates are ideal: a glitch on such a clock is
   not seen here.
 - **Latches** are state that follows its input while open.
+- **Clock gates a synthesizer put in** are proved against the design without them: a register behind a
+  gate equals the one that holds through its own multiplexer.
 - Clear and preset are compared as functions of their own: a register cleared at once is not the
   same as one that waits for its clock.
 - **EQUAL**: every output proved, none missing on either side, no net left undriven, no

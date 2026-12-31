@@ -493,3 +493,31 @@ fn a_product_bit_folded_into_the_logic_behind_it_is_proved() {
     let r = run(&ports, &netlist(None), &netlist(Some(W + 1)));
     assert_ne!(r.verdict, Verdict::Equal, "{:?}", r.sat);
 }
+
+/// 🔑 Clock gates a synthesizer put in: the register loads on a write to one address, which random
+/// inputs never hit, so its clock never runs in simulation. Against the register that holds through
+/// its own multiplexer, alone (one design has gates), and beside a register both designs gate the
+/// same way (both have gates, and the attempt with them driven at random has to be given up). An
+/// enable that leaves out one address bit is never equal.
+#[test]
+fn a_clock_gated_by_synthesis_is_equal_to_the_hold_it_replaces() {
+    const N: usize = 24;
+    let address: Vec<String> = (0..N).map(|k| format!("a{k}")).collect();
+    let enable = |bits: usize| {
+        let mut s = "wire e0,q,g,gb,p,x;\nBUF b0(.A(a0),.Y(e0));\n".to_string();
+        for k in 1..bits {
+            s += &format!("wire e{k};\nAND2 b{k}(.A(e{}),.B(a{k}),.Y(e{k}));\n", k - 1);
+        }
+        s
+    };
+    let both = "ICG cb(.CK(clk),.E(e20),.SE(1'b0),.GCK(gb));\nDFR rb(.CK(gb),.RESET_B(rn),.D(d),.Q(p));\nXOR2 o(.A(q),.B(p),.Y(y));";
+    let hold = |last: &str| format!("{}MUX2 m(.A0(q),.A1(d),.S(e{}),.Y(x));\nDFR r(.CK(clk),.RESET_B(rn),.D(x),.Q(q));\n{last}", enable(N), N - 1);
+    let gate = |bits: usize, last: &str| format!("{}ICG c(.CK(clk),.E(e{}),.SE(1'b0),.GCK(g));\nDFR r(.CK(g),.RESET_B(rn),.D(d),.Q(q));\n{last}", enable(bits), bits - 1);
+    let ports = format!("clk,rn,d,{}", address.join(","));
+    for last in ["BUF o(.A(q),.Y(y));", both] {
+        let r = run(&ports, &hold(last), &gate(N, last));
+        assert_eq!(r.verdict, Verdict::Equal, "{r:?}");
+        let r = run(&ports, &hold(last), &gate(N - 1, last));
+        assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
+    }
+}

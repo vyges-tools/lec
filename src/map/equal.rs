@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::sat::{refine_once, refine_sat_with, RoundSolver, PAIR_CONFLICTS};
-use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate_defined, simulate_freeing_stuck_enables, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
+use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
 use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
@@ -126,8 +126,24 @@ const FRONTIER: usize = 40;
 /// The conflicts one obligation may take when the caller says nothing.
 pub const CONFLICTS: i32 = PAIR_CONFLICTS;
 
-/// The thin sequence: models with the outputs in them, candidates, proof, resets, verdict.
+/// Two attempts at most: with the clock gates that random inputs never open driven at random, so
+/// that what is behind them moves ([`super::simulate_freeing_stuck_enables`]), then without.
+///
+/// 🔑 A design whose clocks were gated by the synthesizer against the one it came from: the gate
+/// has an enable to drive, the register that holds through its own multiplexer has none. Driven at
+/// random, the first moves and the second stands still, and two equal registers are never even
+/// candidates. The first attempt is left out when only one design has such gates.
 pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32) -> Result<EqualReport, String> {
+    let (rep, freed) = attempt(golden, revised, lib, holds, conflicts, true)?;
+    if freed && rep.verdict == Verdict::NotProved {
+        return Ok(attempt(golden, revised, lib, holds, conflicts, false)?.0);
+    }
+    Ok(rep)
+}
+
+/// The thin sequence: models with the outputs in them, candidates, proof, resets, verdict. Also
+/// whether the candidates come from a simulation with clock gates driven at random.
+fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32, free: bool) -> Result<(EqualReport, bool), String> {
     if lib.cells.is_empty() {
         return Err("no cells in the Liberty".into());
     }
@@ -136,7 +152,13 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
     let mut owned = [with_outputs(&g, Side::Golden)?, with_outputs(&r, Side::Revised)?];
     let made: Vec<Vec<super::Clock>> = owned.iter().map(|m| m.clock.clone()).collect();
     let stim = Stimulus::of(&[&g, &r]).with(holds);
-    let (sigs, freed) = simulate_freeing_stuck_enables(&[&owned[0], &owned[1]], &stim)?;
+    let none = vec![BTreeSet::new(); 2];
+    let (mut sigs, mut freed) = simulate(&[&owned[0], &owned[1]], &stim, &none)?;
+    if free && freed.iter().all(|f| !f.is_empty()) {
+        (sigs, _) = simulate(&[&owned[0], &owned[1]], &stim, &freed)?;
+    } else {
+        freed = none;
+    }
     let (mut classes, mut inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
     join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
     let candidates = classes.clone();
@@ -187,7 +209,7 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
     rep.undecided = undecided.iter().map(|r| models[r.0].regs[r.1].clone()).collect();
     (rep.resets, rep.undriven, rep.cut, rep.rounds, rep.sat) = (resets, undriven, cut, rounds, sat);
     rep.reset_inputs = stim.held.into_iter().collect();
-    Ok(rep)
+    Ok((rep, freed.iter().any(|f| !f.is_empty())))
 }
 
 /// One design's model with its outputs as registers and, in the golden one, the constant.
