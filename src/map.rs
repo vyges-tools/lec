@@ -651,6 +651,45 @@ fn simulate_defined(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<String>
     Ok((out, stuck_all))
 }
 
+/// Which registers of `m` load their own value of `held` whatever the inputs and the other
+/// registers are, as far as 64 random runs of [`CYCLES`] single steps can tell: `held[k]` is the
+/// value register `k` has now, `None` for one that may have any.
+pub(crate) fn keeps_held(m: &Model, stim: &Stimulus, held: &[Option<bool>]) -> Result<Vec<bool>, String> {
+    let c = &m.cone;
+    let fixed = |b: bool| if b { !0u64 } else { 0 };
+    let (states, nexts): (Vec<String>, Vec<String>) = c.regs.iter().map(|r| (state_net(r), next_net(r))).unzip();
+    let mut keeps: Vec<bool> = held.iter().map(Option::is_some).collect();
+    let mut val: HashMap<&str, u64> = HashMap::new();
+    let mut x: Vec<u64> = Vec::new();
+    for cycle in RESET_CYCLES..RESET_CYCLES + CYCLES {
+        val.clear();
+        for (net, var) in &c.free {
+            val.insert(net.as_str(), stim.word(var, cycle));
+        }
+        for (s, h) in states.iter().zip(held) {
+            val.insert(s.as_str(), h.map_or_else(|| stim.word(s, cycle), fixed));
+        }
+        for g in &c.gates {
+            x.clear();
+            for s in &g.ins {
+                x.push(match s {
+                    Src::Net(n) => *val.get(n.as_str()).ok_or_else(|| format!("cone gate `{}` reads `{n}` before it is computed", g.out))?,
+                    Src::Const(v) => fixed(*v),
+                });
+            }
+            let y = match &g.logic {
+                Logic::Prim(op) => prim_word(*op, &g.pins, &x)?,
+                Logic::Func(f) => func_word(f, &g.pins, &x),
+            };
+            val.insert(g.out.as_str(), y);
+        }
+        for (k, n) in nexts.iter().enumerate() {
+            keeps[k] &= held[k].is_some_and(|h| val.get(n.as_str()) == Some(&fixed(h)));
+        }
+    }
+    Ok(keeps)
+}
+
 /// Inputs with more undefined words than this are not enumerated: the output is then defined only
 /// where every input is (pessimistic, never wrong).
 const TERNARY_MAX: usize = 6;

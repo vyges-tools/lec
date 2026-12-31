@@ -263,6 +263,30 @@ fn namesakes_among_others_join_their_classes() {
     assert_eq!([turned(0, "s"), turned(1, "q"), turned(1, "s")], [true; 3]);
 }
 
+/// 🔑 A register without reset that only ever loads 1, behind an enable the simulation never opens,
+/// and a second one that loads the first: folded away by synthesis, the outputs are still proved.
+/// One that loads an input is no constant, and folding it is not equal.
+#[test]
+fn registers_that_only_load_a_constant_are_that_constant() {
+    let ins: Vec<String> = (0..24).map(|i| format!("i{i}")).collect();
+    // the enable: 24 inputs high at once, which 64 random runs do not show
+    let mut and = String::new();
+    let mut last = "i0".to_string();
+    for (k, i) in ins.iter().enumerate().skip(1) {
+        and += &format!("wire e{k};\nAND2 g{k}(.A({last}),.B({i}),.Y(e{k}));\n");
+        last = format!("e{k}");
+    }
+    let hold = |r: &str, q: &str, d: &str| format!("wire {q},n{r},a{r},b{r},c{r};\nINV v{r}(.A({last}),.Y(n{r}));\nAND2 x{r}(.A({last}),.B({d}),.Y(a{r}));\nAND2 z{r}(.A(n{r}),.B({q}),.Y(b{r}));\nOR2 o{r}(.A(a{r}),.B(b{r}),.Y(c{r}));\nDFF {r}(.CK(clk),.D(c{r}),.Q({q}));\n");
+    let head = format!("clk,d,{}", ins.join(","));
+    let golden = |first: &str| format!("{and}{}{}AND2 u(.A(d),.B(q2),.Y(y));", hold("r1", "q1", first), hold("r2", "q2", "q1"));
+    let folded = "BUF u(.A(d),.Y(y));";
+    let good = run(&head, &golden("1'b1"), folded);
+    assert_eq!((good.verdict, good.registers, good.constant), (Verdict::Equal, (2, 0), (2, 0)), "{good:?}");
+    assert_eq!(run(&head, folded, &golden("1'b1")).verdict, Verdict::Equal, "in either design");
+    assert_eq!(run(&head, &golden("d"), folded).verdict, Verdict::NotProved);
+    assert_eq!(run(&head, &golden("1'b0"), folded).verdict, Verdict::NotProved);
+}
+
 /// 🔑 Two codes checked and joined at the end, small when one is walked after the other. Registers
 /// that come first read a partial sum of each in turn, so in the netlist's order the two alternate. Eight sums over 60 bits each, a bit in the sums its number names; the
 /// result is whether either code is wrong.

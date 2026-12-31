@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::sat::{refine_once, refine_sat_with, RoundSolver, PAIR_CONFLICTS};
-use super::{attribute, candidate_classes, class_index, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
+use super::{attribute, candidate_classes, class_index, keeps_held, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
 use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
@@ -161,8 +161,10 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, con
     }
     let (mut classes, mut inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
     join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
+    let mut sat = SatEffort::default();
+    join_only_constants(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed, conflicts, &mut sat)?;
     let candidates = classes.clone();
-    let (mut sat, mut rounds) = (SatEffort::default(), 0);
+    let mut rounds = 0;
     // of every round: what one gave up on stays split in all later ones
     let mut undecided: Vec<RegId> = Vec::new();
     loop {
@@ -459,6 +461,63 @@ fn join_namesakes(models: &[&Model], net: &[HashMap<String, String>; 2], classes
         classes[to].extend(moved);
         classes[to].sort_unstable(); // the constant heads its class
     }
+    classes.retain(|c| !c.is_empty());
+    Ok(())
+}
+
+/// A register without reset that only ever loads one value (a byte enable that is always on, passed
+/// from stage to stage) is that constant from its first load on, and synthesis may fold it away.
+/// When the simulation never loads it, it looks like every other register that was never written.
+/// Those without a namesake join the constant's class, all that are proved to keep the value while
+/// all of them have it; what they hold at power-up is taken as it is for a pair of registers
+/// without reset.
+#[allow(clippy::too_many_arguments)]
+fn join_only_constants(models: &[&Model], net: &[HashMap<String, String>; 2], classes: &mut Vec<Vec<RegId>>, inv: &mut Polarity, stim: &Stimulus, freed: &[BTreeSet<String>], conflicts: i32, sat: &mut SatEffort) -> Result<(), String> {
+    let Some(home) = classes.iter().position(|c| c.iter().any(|r| models[r.0].constant == Some(r.1))) else { return Ok(()) };
+    let name = |m: usize, k: usize| net[m].get(&models[m].regs[k].instance).map(String::as_str);
+    let names = [0, 1].map(|m| (0..models[m].regs.len()).filter_map(|k| name(m, k)).collect::<BTreeSet<_>>());
+    let (raw, _) = simulate_defined(models, stim, freed)?;
+    let mut joins: BTreeMap<RegId, bool> = BTreeMap::new();
+    for (m, model) in models.iter().enumerate() {
+        let lone = |k: usize| !added(model, k) && raw[m][k].1.iter().all(|w| *w == 0) && name(m, k).is_some_and(|n| !names[1 - m].contains(n));
+        let lone: Vec<bool> = (0..model.regs.len()).map(lone).collect();
+        for value in [true, false] {
+            let mut held: Vec<Option<bool>> = lone.iter().map(|l| l.then_some(value)).collect();
+            while held.iter().any(Option::is_some) {
+                let keeps = keeps_held(model, stim, &held)?;
+                let mut left = false;
+                for (h, k) in held.iter_mut().zip(keeps) {
+                    left |= h.is_some() && !k;
+                    *h = h.filter(|_| k);
+                }
+                if !left {
+                    break;
+                }
+            }
+            // the runs may never open an enable, and then a register keeps either value: proved for
+            // these alone, every other register being free
+            let kept: Vec<RegId> = (0..held.len()).filter(|&k| held[k].is_some() && !joins.contains_key(&(m, k))).map(|k| (m, k)).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let zero = (0, models[0].constant.unwrap_or_default());
+            let mut alone: Vec<Vec<RegId>> = vec![std::iter::once(zero).chain(kept.iter().copied()).collect()];
+            let taken: BTreeSet<RegId> = alone[0].iter().copied().collect();
+            alone.extend(models.iter().enumerate().flat_map(|(m, x)| (0..x.regs.len()).map(move |k| (m, k))).filter(|r| !taken.contains(r)).map(|r| vec![r]));
+            let mut turned: Polarity = models.iter().map(|x| vec![false; x.regs.len()]).collect();
+            kept.iter().for_each(|r| turned[r.0][r.1] = value);
+            refine_sat_with(models, &mut alone, &turned, conflicts, true, sat)?;
+            joins.extend(alone.iter().filter(|c| c.contains(&zero)).flatten().filter(|r| **r != zero).map(|&r| (r, value)));
+        }
+    }
+    for c in classes.iter_mut() {
+        c.retain(|r| !joins.contains_key(r));
+    }
+    for (&(m, k), &value) in &joins {
+        inv[m][k] = value;
+        classes[home].push((m, k));
+    }
+    classes[home].sort_unstable(); // the constant heads its class
     classes.retain(|c| !c.is_empty());
     Ok(())
 }
