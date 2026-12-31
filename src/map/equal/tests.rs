@@ -237,6 +237,32 @@ fn namesakes_join_unless_their_values_contradict() {
     assert_eq!((turned("p"), turned("q")), (false, true));
 }
 
+/// 🔑 Two registers of one name become candidates also when each already looks like others of both
+/// designs: `p` and `q` load the same in the golden design, and the revised `q` stores the
+/// complement; its class is turned as a whole.
+#[test]
+fn namesakes_among_others_join_their_classes() {
+    let l = lib();
+    let nl = |b: &str| crate::netlist::parse(&format!("module t(clk,a,y,z,w);\ninput clk,a; output y,z,w;\n{b}\nendmodule\n")).unwrap();
+    let g = nl("wire n;\nINV i(.A(a),.Y(n));\nDFF p(.CK(clk),.D(a),.Q(y));\nDFF q(.CK(clk),.D(a),.Q(z));\nDFF s(.CK(clk),.D(n),.Q(w));");
+    let r = nl("wire n;\nINV i(.A(a),.Y(n));\nDFF p(.CK(clk),.D(a),.Q(y));\nDFF q(.CK(clk),.D(n),.Q(z));\nDFF s(.CK(clk),.D(n),.Q(w));");
+    let (dg, dr) = (Design::any_edge_model(&g, &l), Design::any_edge_model(&r, &l));
+    let m = [with_outputs(&dg, Side::Golden).unwrap(), with_outputs(&dr, Side::Revised).unwrap()];
+    let nets = [&g, &r].map(|n| register_nets(n, &l));
+    let of = |k: usize, i: &str| (k, m[k].regs.iter().position(|x| x.instance == i).unwrap());
+    let shared = [vec![of(0, "p"), of(0, "q"), of(1, "p")], vec![of(0, "s"), of(1, "q"), of(1, "s")]];
+    let mut classes = shared.to_vec();
+    classes.extend((0..2).flat_map(|k| (0..m[k].regs.len()).map(move |i| (k, i))).filter(|r| !shared.concat().contains(r)).map(|r| vec![r]));
+    let mut inv: Polarity = m.iter().map(|x| vec![false; x.regs.len()]).collect();
+    join_namesakes(&[&m[0], &m[1]], &nets, &mut classes, &mut inv, &Stimulus::of(&[&dg, &dr]), &[BTreeSet::new(), BTreeSet::new()]).unwrap();
+    let mut all = shared.concat();
+    all.sort_unstable();
+    assert!(classes.contains(&all), "{classes:?}");
+    let turned = |k: usize, i: &str| inv[k][of(k, i).1];
+    assert_eq!([turned(0, "p"), turned(0, "q"), turned(1, "p")], [false; 3]);
+    assert_eq!([turned(0, "s"), turned(1, "q"), turned(1, "s")], [true; 3]);
+}
+
 /// 🔑 Two codes checked and joined at the end, small when one is walked after the other. Registers
 /// that come first read a partial sum of each in turn, so in the netlist's order the two alternate. Eight sums over 60 bits each, a bit in the sums its number names; the
 /// result is whether either code is wrong.

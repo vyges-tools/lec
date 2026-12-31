@@ -413,26 +413,31 @@ fn seen_to_differ(models: &[&Model], stim: &Stimulus, unproved: &mut BTreeMap<St
     Ok(())
 }
 
-/// Two registers of one name, each in a class without the other design, become candidates for each
-/// other when their defined values never contradict (or always do: one stores the complement).
+/// The classes of two registers of one name become one when the two's defined values never
+/// contradict (or always do: one stores the complement).
 ///
 /// 🔑 A signature also says WHERE a register is undefined, and that depends on how its logic is
 /// grouped: a choice between `a` and `a ^ x` with `x` undefined is `a` in one form when the choice
 /// falls on `a`, and undefined in another. A register behind a corrected read, loaded from others
 /// that have no reset, was equal and never compared. The proof still decides.
+///
+/// 🔑 Also when each of the two already looks like others of both designs: the same output of two
+/// ports, both quiet in simulation, share a class, and undefined a cycle longer their partners share
+/// another. The proof takes the ports apart, and each was left alone. Whole classes are joined, as
+/// the proof only splits: from a coarser start it finds all that it finds from a finer one.
 fn join_namesakes(models: &[&Model], net: &[HashMap<String, String>; 2], classes: &mut Vec<Vec<RegId>>, inv: &mut Polarity, stim: &Stimulus, freed: &[BTreeSet<String>]) -> Result<(), String> {
     let named = |m: usize| -> BTreeMap<&str, RegId> { models[m].regs.iter().enumerate().map(|(k, r)| (net[m].get(&r.instance).unwrap_or(&r.instance).as_str(), (m, k))).collect() };
     let (g, r) = (named(0), named(1));
     let mut at: HashMap<RegId, usize> = classes.iter().enumerate().flat_map(|(c, cl)| cl.iter().map(move |&r| (r, c))).collect();
     let mut pairs: Vec<(RegId, RegId)> = g.iter().filter_map(|(n, &a)| Some((a, *r.get(n)?))).collect();
-    pairs.retain(|(a, b)| !of_both(&classes[at[a]]) && !of_both(&classes[at[b]]));
+    pairs.retain(|(a, b)| at[a] != at[b]);
     if pairs.is_empty() {
         return Ok(());
     }
     let (raw, _) = simulate_defined(models, stim, freed)?;
     for (a, b) in pairs {
         let (ca, cb) = (at[&a], at[&b]);
-        if of_both(&classes[ca]) || of_both(&classes[cb]) {
+        if ca == cb {
             continue; // joined by an earlier pair
         }
         let ((va, ka), (vb, kb)) = (&raw[0][a.1], &raw[1][b.1]);
@@ -443,12 +448,16 @@ fn join_namesakes(models: &[&Model], net: &[HashMap<String, String>; 2], classes
             (true, false) => true,
             (true, true) => continue,
         };
-        let moved = std::mem::take(&mut classes[cb]);
+        // the constant's class stays, and so does its polarity
+        let is_const = |c: usize| classes[c].iter().any(|r| models[r.0].constant == Some(r.1));
+        let (from, to) = if is_const(cb) { (ca, cb) } else { (cb, ca) };
+        let moved = std::mem::take(&mut classes[from]);
         if (inv[0][a.1] ^ inv[1][b.1]) != complement {
             moved.iter().for_each(|&(m, k)| inv[m][k] ^= true);
         }
-        at.extend(moved.iter().map(|&x| (x, ca)));
-        classes[ca].extend(moved);
+        at.extend(moved.iter().map(|&x| (x, to)));
+        classes[to].extend(moved);
+        classes[to].sort_unstable(); // the constant heads its class
     }
     classes.retain(|c| !c.is_empty());
     Ok(())
