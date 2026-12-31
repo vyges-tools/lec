@@ -811,6 +811,42 @@ impl<'a> Design<'a> {
     }
 }
 
+/// Gives each `inout` port the part it plays here, as this engine compares `outputs` and lets
+/// `inputs` go free: one that a cell, a constant or another input drives is an output, compared with
+/// the other design's; one that nothing drives is an input, the same free variable in both. Read as
+/// neither, a pad that is only read was an undriven net of each design alone, and a pad driven
+/// differently in the two was never compared.
+///
+/// One on a pin of unknown or `inout` direction (a pad cell, a cell the Liberty lacks) stays as it
+/// is: nothing says who drives it.
+pub fn direct_inouts(nl: &mut Netlist, lib: &Lib) {
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    {
+        let d = Design::new(nl, lib);
+        let either: BTreeSet<&str> = nl
+            .insts
+            .iter()
+            .flat_map(|i| i.conns.iter().map(move |(pin, net)| (i, pin, net)))
+            .filter(|(i, pin, _)| match lib.cells.get(&i.cell) {
+                Some(c) => c.pins.get(*pin).is_some_and(|p| !matches!(p.direction, Dir::In | Dir::Out)),
+                None => true,
+            })
+            .map(|(_, _, net)| net.as_str())
+            .collect();
+        for p in &nl.inouts {
+            let source = d.alias.get(p.as_str()).copied().unwrap_or(p.as_str());
+            if either.contains(p.as_str()) || either.contains(source) {
+                continue;
+            }
+            let driven = d.driver.contains_key(source) || d.constants.contains_key(source) || nl.inputs.iter().any(|i| i == source);
+            if driven { &mut outputs } else { &mut inputs }.push(p.clone());
+        }
+    }
+    nl.inouts.retain(|p| !inputs.contains(p) && !outputs.contains(p));
+    nl.inputs.extend(inputs);
+    nl.outputs.extend(outputs);
+}
+
 /// The alias classes of `nl.aliases` (`assign a = b;`, transitively), each name mapped to its
 /// class's SOURCE: the one member that a gate drives, a `supply` holds constant, or that is a
 /// primary input. With no source the class is one undriven net, named by its least member so every
@@ -1616,6 +1652,26 @@ mod tests {
     }
     fn nl(src: &str) -> Netlist {
         crate::netlist::parse(src).unwrap()
+    }
+
+    /// An `inout` port nothing drives is an input, one a cell drives is an output and is compared;
+    /// one on a cell the Liberty lacks is left as it is.
+    #[test]
+    fn an_inout_port_is_an_input_or_an_output_by_what_drives_it() {
+        let directed = |src: &str| {
+            let mut n = nl(src);
+            direct_inouts(&mut n, &lib());
+            n
+        };
+        let read = directed("module t(p,y);\ninout p; output y;\nINV u(.A(p),.Y(y));\nendmodule\n");
+        assert_eq!((read.inputs.as_slice(), read.inouts.len()), (&["p".to_string()][..], 0));
+        let through = directed("module t(p,y);\ninout p; output y;\nassign y = p;\nendmodule\n");
+        assert_eq!(through.inputs, ["p"]);
+        let drive = |cell: &str| directed(&format!("module t(a,p);\ninput a; inout p;\n{cell} u(.A(a),.Y(p));\nendmodule\n"));
+        assert_eq!(drive("INV").outputs, ["p"]);
+        assert!(equivalence(&drive("INV"), &drive("INV"), &lib()).unwrap().equivalent);
+        assert!(!equivalence(&drive("INV"), &drive("BUF"), &lib()).unwrap().equivalent, "a pad driven the other way round is a difference");
+        assert_eq!(drive("NOSUCH").inouts, ["p"]);
     }
 
     /// An output that is only an `assign` alias of another port is that port's net. Unresolved, it

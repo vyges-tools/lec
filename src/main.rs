@@ -11,7 +11,7 @@
 
 use std::process::exit;
 
-use vyges_lec::lec::{self, LecReport};
+use vyges_lec::lec::{self, direct_inouts, LecReport};
 use vyges_lec::{liberty::Lib, netlist};
 
 /// A diagnostic as a structured event (`LEC-ERROR`, or `LEC-WARNING` for a warning; `vyges-events/1.0`)
@@ -535,8 +535,9 @@ pub fn main() {
                 exit(2)
             })
         });
-        let d = netlist::load(design).unwrap_or_else(|e| die(&format!("{design}: {e}")));
+        let mut d = netlist::load(design).unwrap_or_else(|e| die(&format!("{design}: {e}")));
         let lib = Lib::load(&libp).unwrap_or_else(|e| die(&format!("{libp}: {e}")));
+        direct_inouts(&mut d, &lib);
         prove(&args, &d, &lib, &nets, bound);
         return;
     }
@@ -549,9 +550,11 @@ pub fn main() {
         exit(2);
     };
 
-    let g = netlist::load(gold).unwrap_or_else(|e| die(&format!("{gold}: {e}")));
-    let r = netlist::load(rev).unwrap_or_else(|e| die(&format!("{rev}: {e}")));
+    let mut g = netlist::load(gold).unwrap_or_else(|e| die(&format!("{gold}: {e}")));
+    let mut r = netlist::load(rev).unwrap_or_else(|e| die(&format!("{rev}: {e}")));
     let lib = Lib::load(&libp).unwrap_or_else(|e| die(&format!("{libp}: {e}")));
+    direct_inouts(&mut g, &lib);
+    direct_inouts(&mut r, &lib);
 
     if cmd == "sec" {
         sec(&args, &g, &r, &lib);
@@ -656,7 +659,8 @@ fn chain(args: &[String]) {
     for (i, step) in steps.iter().enumerate() {
         let file = step_netlist(step, i, &dir).unwrap_or_else(|e| die(&e));
         let file = file.to_string_lossy().to_string();
-        let n = netlist::load(&file).unwrap_or_else(|e| die(&format!("{step}: {e}")));
+        let mut n = netlist::load(&file).unwrap_or_else(|e| die(&format!("{step}: {e}")));
+        direct_inouts(&mut n, &lib);
         if let Some((name, g)) = &prev {
             let report = run_check(&engine, g, &n, &lib);
             emit_lec_events(&report);
