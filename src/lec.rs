@@ -514,6 +514,27 @@ impl<'a> Design<'a> {
         Ok((net, falls))
     }
 
+    /// [`Design::through_inverters`], and with `gates` through library clock-gate cells too: the clock
+    /// behind them, whether the way from the last of them inverts it, and the gates.
+    ///
+    /// A gate is passed only when what it clocks is reached upright: its registers then load at the
+    /// edge of its own clock pin that opens it, under the enable it holds there, whatever makes that
+    /// clock. Behind an inverter the gate's output stays a clock of its own.
+    fn through_gates(&self, net: &str, gates: bool) -> Result<(String, bool, Vec<usize>), String> {
+        let (mut net, mut falls) = self.through_inverters(net)?;
+        let mut passed = Vec::new();
+        while gates && !falls && !self.nl.inputs.contains(&net) {
+            let Some(&(i, _)) = self.driver.get(net.as_str()) else { break };
+            let cell = &self.lib.cells[&self.nl.insts[i].cell];
+            let latched_low = matches!(cell.clock_gating.as_deref(), Some("latch_posedge" | "latch_posedge_precontrol" | "latch_posedge_postcontrol"));
+            let (true, Some(ck), false) = (latched_low, cell.clock_pin.as_deref(), passed.contains(&i)) else { break };
+            let Src::Net(from) = src_of(&self.nl.insts[i], ck)? else { break };
+            passed.push(i);
+            (net, falls) = self.through_inverters(&from)?;
+        }
+        Ok((net, falls, passed))
+    }
+
     fn trace_clock(&self, reg: &str, net: &str, seen: &mut BTreeSet<String>) -> Result<(String, Vec<usize>), String> {
         let net = self.alias.get(net).copied().unwrap_or(net);
         if self.nl.inputs.iter().any(|p| p == net) {
@@ -1213,9 +1234,13 @@ pub(crate) fn seq_cone(d: &Design, endpoints: &[String]) -> Result<Cone, String>
                     let Src::Net(net) = src_of(inst, &reg.clock)? else {
                         return Err(format!("register `{}`: clock pin `{}` is tied to a constant", inst.name, reg.clock));
                     };
-                    let (net, inverted) = d.through_inverters(&net)?;
-                    collect(&net, d, &mut c, &mut done, &mut BTreeSet::new())?;
-                    (format!("{net}{MADE}"), inverted, Vec::new())
+                    let (net, inverted, gates) = d.through_gates(&net, !reg.falling)?;
+                    if d.nl.inputs.contains(&net) {
+                        (net, inverted, gates)
+                    } else {
+                        collect(&net, d, &mut c, &mut done, &mut BTreeSet::new())?;
+                        (format!("{net}{MADE}"), inverted, gates)
+                    }
                 }
                 p => p?,
             };

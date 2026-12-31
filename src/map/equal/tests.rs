@@ -521,3 +521,21 @@ fn a_clock_gated_by_synthesis_is_equal_to_the_hold_it_replaces() {
         assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
     }
 }
+
+/// The same on a clock the design makes itself, a divider, and on an inverted one: the enable is read
+/// at the edge that opens the gate. A gate that is left out, or on the other edge, is not equal.
+#[test]
+fn a_gate_on_a_made_or_inverted_clock_is_looked_through() {
+    let divided = "wire t,nt;\nINV i(.A(t),.Y(nt));\nDFR dv(.CK(clk),.RESET_B(rn),.D(nt),.Q(t));\n";
+    let inverted = "wire t;\nINV i(.A(clk),.Y(t));\n";
+    let hold = "wire q,x;\nMUX2 m(.A0(q),.A1(d),.S(en),.Y(x));\nDFR r(.CK(t),.RESET_B(rn),.D(x),.Q(q));\nBUF o(.A(q),.Y(y));";
+    let gate = |ck: &str| format!("wire q,g;\nICG c(.CK({ck}),.E(en),.SE(1'b0),.GCK(g));\nDFR r(.CK(g),.RESET_B(rn),.D(d),.Q(q));\nBUF o(.A(q),.Y(y));");
+    for clock in [divided, inverted] {
+        let r = run("clk,rn,d,en", &format!("{clock}{hold}"), &format!("{clock}{}", gate("t")));
+        assert_eq!(r.verdict, Verdict::Equal, "{r:?}");
+        let r = run("clk,rn,d,en", &format!("{clock}{hold}"), &format!("{clock}{}", gate("clk")));
+        assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
+        let free = "wire q;\nDFR r(.CK(t),.RESET_B(rn),.D(d),.Q(q));\nBUF o(.A(q),.Y(y));";
+        assert_ne!(run("clk,rn,d,en", &format!("{clock}{hold}"), &format!("{clock}{free}")).verdict, Verdict::Equal);
+    }
+}
