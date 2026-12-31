@@ -33,6 +33,32 @@ fn folded_constants_and_merged_registers_are_equal() {
     assert_eq!((r.verdict, r.proved, r.registers, r.constant), (Verdict::Equal, 1, (4, 1), (2, 0)), "{r:?}");
 }
 
+/// 🔑 A chain that random inputs never wake (its first register loads the AND of twenty inputs) starts in the
+/// constant's class whole. Random states take it apart before the solver, and what belongs together stays so.
+#[test]
+fn a_design_that_never_wakes_is_taken_apart_at_random() {
+    let ins: Vec<String> = (0..20).map(|k| format!("i{k}")).collect();
+    let mut g = String::from("wire w0;\nBUF b0(.A(i0),.Y(w0));\n");
+    for k in 1..20 {
+        g += &format!("wire w{k};\nAND2 a{k}(.A(w{}),.B(i{k}),.Y(w{k}));\n", k - 1);
+    }
+    let chain = |p: &str| {
+        let mut s = format!("wire {p}0;\nDFR {p}r0(.CK(clk),.RESET_B(rn),.D(w19),.Q({p}0));\n");
+        for k in 1..12 {
+            s += &format!("wire {p}{k};\nDFR {p}r{k}(.CK(clk),.RESET_B(rn),.D({p}{}),.Q({p}{k}));\n", k - 1);
+        }
+        s
+    };
+    let ports = format!("clk,rn,{}", ins.join(","));
+    let r = run(&ports, &format!("{g}{}BUF u(.A(p11),.Y(y));", chain("p")), &format!("{g}{}BUF u(.A(q11),.Y(y));", chain("q")));
+    assert_eq!((r.verdict, r.registers, r.constant), (Verdict::Equal, (12, 12), (0, 0)), "{r:?}");
+    assert!(r.sat.disproved <= 2, "left to the solver: {:?}", r.sat);
+    // one register less in the chain is still seen
+    let short = chain("q");
+    let r = run(&ports, &format!("{g}{}BUF u(.A(p11),.Y(y));", chain("p")), &format!("{g}{short}BUF u(.A(q10),.Y(y));"));
+    assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
+}
+
 /// A register held at 1 is not one held at 0.
 #[test]
 fn the_wrong_constant_is_seen() {

@@ -46,7 +46,7 @@ usage:
                           [--refine sat|bdd|both]
                           [--write-map MAP.json] [-o OUT] [--json] [--fail-on-diff]
   vyges physical lec equal GOLDEN.v REVISED.v --lib L.lib [--ranges RANGES.json]
-                          [--hold NET=0|1]... [--reset NET=0|1]... [--conflicts N]
+                          [--hold NET=0|1]... [--reset NET=0|1]... [--conflicts N] [--progress]
                           [-o OUT] [--json] [--fail-on-diff]
   vyges physical lec prove DESIGN.v --lib L.lib --never NET [--never NET ...] [--bound N]
                           [-o OUT] [--json] [--fail-on-diff]
@@ -99,6 +99,8 @@ flags:
                    they split being an error
   --conflicts N    equal: the solver's effort for one obligation (default 1000); more for wide
                    comparators and multipliers it gave up on
+  --progress       equal: tell on stderr how far the proof is, and each register class that took
+                   five seconds or more
   --step FILE      chain, repeatable: one step of the flow, in order (.v or .odb); at least two
   --keep-netlists DIR
                    chain: where the netlists written from .odb steps go (default: a fresh
@@ -963,7 +965,8 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
             exit(2)
         }
     });
-    let rep = eq::equal(g, r, lib, &holds, conflicts).unwrap_or_else(|e| die(&e));
+    let tell = args.iter().any(|a| a == "--progress");
+    let rep = eq::equal_told(g, r, lib, &holds, conflicts, tell).unwrap_or_else(|e| die(&e));
     let (word, code, sev) = match rep.verdict {
         eq::Verdict::Equal => ("EQUAL ✓", "LEC-EQUAL", Severity::Info),
         eq::Verdict::Different => ("DIFFERENT ✗", "LEC-DIFFERENT", Severity::Error),

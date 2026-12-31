@@ -29,6 +29,7 @@ mod cut;
 mod sweep;
 
 use super::{class_index, ClassOf, Key, Model, Polarity, RegId, SatEffort};
+use super::compiled::{run, Compiled, In};
 use crate::lec::{next_net, state_net, Logic, Op, Src};
 
 /// Conflicts one obligation may take before its member is undecided. ABC's `&scorr` default is
@@ -58,6 +59,13 @@ pub(crate) fn refine_sat_with(models: &[&Model], classes: &mut Vec<Vec<RegId>>, 
     let mut rounds = 0;
     loop {
         rounds += 1;
+        // before each round: what the solver took out of a class wakes what it feeds
+        if plain {
+            let split = split_at_random(models, &sim, classes, inv, rounds, effort);
+            if let Some(s) = &mut seeds {
+                s.extend(split);
+            }
+        }
         let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
         let active = super::active_classes(models, classes, &readers, seeds.as_deref());
         let split = sat_round(models, &sim, classes, &active, &class_of, (limit, plain), &mut undecided, effort)?;
@@ -66,6 +74,64 @@ pub(crate) fn refine_sat_with(models: &[&Model], classes: &mut Vec<Vec<RegId>>, 
         }
         seeds = Some(split);
     }
+}
+
+/// Passes of [`split_at_random`] in a row that split nothing before it stops.
+const IDLE_PASSES: usize = 8;
+
+/// Classes split by random states and inputs until these split no more: each class one random value,
+/// every register one step on, the members that then differ told apart. Returns every member of a class that
+/// split. `round` gives each call states of its own.
+///
+/// 🔑 A design that random inputs never wake (a controller waiting for its start-up sequence) leaves nearly
+/// every register in the constant's class. The solver takes those out a layer a round, each with a
+/// counter-example of its own. ⛔ Nothing is lost: such a state is a counter-example under the classes as
+/// they stand, which the solver would have found too, and two registers that belong together differ in none.
+fn split_at_random(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>, inv: &Polarity, round: usize, effort: &SatEffort) -> Vec<RegId> {
+    let (start, before) = (std::time::Instant::now(), classes.len());
+    // more passes than a call takes
+    let first = round << 16;
+    let (mut pass, mut idle, mut split) = (first, 0, Vec::new());
+    while idle < IDLE_PASSES {
+        let class_of = class_index(models, classes, &|r: RegId| inv[r.0][r.1]);
+        // even odds, then mostly 0, then mostly 1: a wide AND and a wide OR open too
+        let word = |v: &Var| -> u64 {
+            let w = |k: usize| match v {
+                Var::Class(c) => super::input_word("", (c << 32) ^ (pass << 2) ^ k),
+                Var::Input(n) => super::input_word(n, (pass << 2) ^ k),
+            };
+            match pass % 3 {
+                0 => w(0),
+                1 => w(0) & w(1) & w(2),
+                _ => w(0) | w(1) | w(2),
+            }
+        };
+        let next: Vec<Vec<u64>> = models.iter().zip(sim).zip(&class_of).map(|((m, cs), co)| evaluate(m, cs, co, &word).1).collect();
+        let mut out: Vec<Vec<RegId>> = Vec::with_capacity(classes.len());
+        for cl in classes.iter() {
+            // the parts in order of their first member, as the solver leaves them
+            let from = out.len();
+            let mut part: FxHashMap<u64, usize> = FxHashMap::default();
+            for &r in cl {
+                let w = if inv[r.0][r.1] { !next[r.0][r.1] } else { next[r.0][r.1] };
+                let p = *part.entry(w).or_insert_with(|| {
+                    out.push(Vec::new());
+                    out.len() - 1
+                });
+                out[p].push(r);
+            }
+            if out.len() > from + 1 {
+                split.extend(cl.iter().copied());
+            }
+        }
+        idle = if out.len() > classes.len() { 0 } else { idle + 1 };
+        *classes = out;
+        pass += 1;
+    }
+    if effort.tell {
+        eprintln!("  .. {:8.1} s  {before} class(es) split into {} by {} passes of random states", start.elapsed().as_secs_f64(), classes.len(), pass - first);
+    }
+    split
 }
 
 /// The first round of [`refine_sat_with`] alone: what the proof tells apart while every candidate
@@ -87,8 +153,13 @@ fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>,
     let mut parts_of: Vec<Option<Vec<Vec<RegId>>>> = vec![None; classes.len()];
     // for `equal` the classes with an obligation the solver does not settle quickly wait until all
     // others are done: what those proved is then known to it ([`RoundSolver::differ`])
+    let start = std::time::Instant::now();
     for quick in if plain { vec![true, false] } else { vec![false] } {
         rs.quick = quick;
+        if effort.tell {
+            let left = (0..classes.len()).filter(|&k| parts_of[k].is_none() && active[k] && classes[k].len() > 1).count();
+            eprintln!("  .. {:8.1} s  {left} class(es) to prove, {}", start.elapsed().as_secs_f64(), if quick { "a short try each" } else { "at length" });
+        }
         for (k, (cl, &act)) in classes.iter().zip(active).enumerate() {
             if parts_of[k].is_some() {
                 continue;
@@ -98,7 +169,13 @@ fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>,
                 continue;
             }
             let before = (undecided.len(), *effort);
+            let t0 = std::time::Instant::now();
             let parts = split_class(models, sim, cl, class_of, &mut rs, &mut sims, undecided, effort)?;
+            if effort.tell && t0.elapsed().as_secs() >= 5 {
+                let name = &models[cl[0].0].regs[cl[0].1].name;
+                let gave_up = undecided.len() - before.0;
+                eprintln!("  .. {:8.1} s  class of {name}: {} register(s), {} part(s), {gave_up} given up, {:.1} s", start.elapsed().as_secs_f64(), cl.len(), parts.len(), t0.elapsed().as_secs_f64());
+            }
             if quick && undecided.len() > before.0 {
                 undecided.truncate(before.0);
                 *effort = before.1;
@@ -231,180 +308,6 @@ impl Signatures {
     }
 }
 
-/// One model's cone by index, compiled once per refinement so a resimulation is one pass over
-/// words (resolving every input by name per pass cost a core minutes per class).
-struct Compiled {
-    ins: Vec<Vec<In>>,
-    /// each gate's function over its inputs by position ([`program`])
-    prog: Vec<Vec<Ins>>,
-    /// state nets read (by [`In::State`]), looked up in the round's classes per resimulation
-    states: Vec<String>,
-    /// free-input variable names read (by [`In::Free`])
-    frees: Vec<String>,
-    /// each register's next value
-    next: Vec<In>,
-    /// each register's state net
-    reg_state: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-enum In {
-    Const(bool),
-    Gate(usize),
-    State(usize),
-    Free(usize),
-}
-
-impl Compiled {
-    /// Each gate input resolved as the BDD and CNF builders resolve it: a gate already computed,
-    /// then a state, then a free input; anything else is an error.
-    fn of(model: &Model) -> Result<Compiled, String> {
-        let c = &model.cone;
-        let mut out = Compiled { ins: Vec::with_capacity(c.gates.len()), prog: Vec::with_capacity(c.gates.len()), states: Vec::new(), frees: Vec::new(), next: Vec::new(), reg_state: Vec::new() };
-        let mut st: FxHashMap<&str, usize> = FxHashMap::default();
-        let mut fr: FxHashMap<&str, usize> = FxHashMap::default();
-        let mut done: FxHashMap<&str, usize> = FxHashMap::default();
-        let mut resolve = |n: &str, done: &FxHashMap<&str, usize>, out: &mut Compiled| -> Option<In> {
-            if let Some(&g) = done.get(n) {
-                return Some(In::Gate(g));
-            }
-            if let Some(k) = model.state.get(n) {
-                let i = *st.entry(k.as_str()).or_insert_with(|| {
-                    out.states.push(k.to_string());
-                    out.states.len() - 1
-                });
-                return Some(In::State(i));
-            }
-            let v = c.free.get(n)?;
-            let i = *fr.entry(v.as_str()).or_insert_with(|| {
-                out.frees.push(v.clone());
-                out.frees.len() - 1
-            });
-            Some(In::Free(i))
-        };
-        for (g, gate) in c.gates.iter().enumerate() {
-            let mut ins = Vec::with_capacity(gate.ins.len());
-            for s in &gate.ins {
-                ins.push(match s {
-                    Src::Const(v) => In::Const(*v),
-                    Src::Net(n) => resolve(n, &done, &mut out).ok_or_else(|| format!("cone gate `{}` reads `{n}` before it is computed", gate.out))?,
-                });
-            }
-            out.prog.push(program(&gate.logic, &gate.pins, ins.len()).map_err(|e| format!("cone gate `{}`: {e}", gate.out))?);
-            out.ins.push(ins);
-            done.insert(gate.out.as_str(), g);
-        }
-        for r in &model.regs {
-            let n = next_net(&r.instance);
-            // a next net nothing computes reads 0, as the word evaluation always did
-            let i = resolve(&n, &done, &mut out).unwrap_or(In::Const(false));
-            out.next.push(i);
-            out.reg_state.push(state_net(&r.instance));
-        }
-        Ok(out)
-    }
-}
-
-/// One step of a gate program, a stack machine over words: `Arg(k)` pushes input `k`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ins {
-    Arg(u32),
-    One,
-    Zero,
-    Not,
-    And,
-    Or,
-    Xor,
-}
-
-/// A gate's function as a program over its inputs by position, pins resolved once: the same
-/// rules as [`super::func_word`] and [`super::prim_word`], which resolve them on every call.
-fn program(logic: &Logic, pins: &[String], n: usize) -> Result<Vec<Ins>, String> {
-    fn func(f: &Func, pins: &[String], out: &mut Vec<Ins>) -> Result<(), String> {
-        match f {
-            Func::Port(p) => out.push(Ins::Arg(pins.iter().position(|q| q == p).ok_or_else(|| format!("function reads `{p}`, not a pin"))? as u32)),
-            Func::Not(a) => {
-                func(a, pins, out)?;
-                out.push(Ins::Not);
-            }
-            Func::And(a, b) | Func::Or(a, b) | Func::Xor(a, b) => {
-                func(a, pins, out)?;
-                func(b, pins, out)?;
-                out.push(match f {
-                    Func::And(..) => Ins::And,
-                    Func::Or(..) => Ins::Or,
-                    _ => Ins::Xor,
-                });
-            }
-            Func::One => out.push(Ins::One),
-            Func::Zero => out.push(Ins::Zero),
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    match logic {
-        Logic::Func(f) => func(f, pins, &mut out)?,
-        Logic::Prim(op) => {
-            if n == 0 {
-                return Err("primitive needs inputs".into());
-            }
-            let need = |k: usize| if n == k { Ok(()) } else { Err(format!("primitive expected {k} input(s), got {n}")) };
-            let fold = |out: &mut Vec<Ins>, op: Ins| {
-                out.push(Ins::Arg(0));
-                for k in 1..n {
-                    out.push(Ins::Arg(k as u32));
-                    out.push(op);
-                }
-            };
-            match op {
-                Op::Buf | Op::Not => {
-                    need(1)?;
-                    out.push(Ins::Arg(0));
-                }
-                Op::And | Op::Nand => fold(&mut out, Ins::And),
-                Op::Or | Op::Nor => fold(&mut out, Ins::Or),
-                Op::Xor | Op::Xnor => fold(&mut out, Ins::Xor),
-                Op::Mux => {
-                    need(3)?;
-                    let idx = |want: &str| pins.iter().position(|p| p.eq_ignore_ascii_case(want));
-                    let (Some(a), Some(b), Some(s)) = (idx("A"), idx("B"), idx("S")) else { return Err("MUX needs pins A, B, S".into()) };
-                    out.extend([Ins::Arg(s as u32), Ins::Arg(b as u32), Ins::And, Ins::Arg(s as u32), Ins::Not, Ins::Arg(a as u32), Ins::And, Ins::Or]);
-                }
-            }
-            if matches!(op, Op::Not | Op::Nand | Op::Nor | Op::Xnor) {
-                out.push(Ins::Not);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A gate program run over the input words `x`.
-fn run(prog: &[Ins], x: &[u64], stack: &mut Vec<u64>) -> u64 {
-    stack.clear();
-    for &i in prog {
-        match i {
-            Ins::Arg(k) => stack.push(x[k as usize]),
-            Ins::One => stack.push(!0),
-            Ins::Zero => stack.push(0),
-            Ins::Not => {
-                let a = stack.pop().unwrap_or(0);
-                stack.push(!a);
-            }
-            Ins::And | Ins::Or | Ins::Xor => {
-                let b = stack.pop().unwrap_or(0);
-                let a = stack.pop().unwrap_or(0);
-                stack.push(match i {
-                    Ins::And => a & b,
-                    Ins::Or => a | b,
-                    _ => a ^ b,
-                });
-            }
-        }
-    }
-    stack.pop().unwrap_or(0)
-}
-
 /// Every gate's value, and every register's next value, with the variables' words from `word`; a
 /// state reads its class's value.
 fn evaluate(model: &Model, cs: &Compiled, co: &ClassOf, word: &dyn Fn(&Var) -> u64) -> (Vec<u64>, Vec<u64>) {
@@ -425,6 +328,7 @@ fn evaluate(model: &Model, cs: &Compiled, co: &ClassOf, word: &dyn Fn(&Var) -> u
     let read = |i: In, val: &[u64]| -> u64 {
         match i {
             In::Const(v) => if v { !0 } else { 0 },
+            In::Unknown => 0,
             In::Gate(g) => val[g],
             In::State(s) => state[s],
             In::Free(f) => free[f],
@@ -890,6 +794,7 @@ fn prim_lit(cnf: &mut Cnf, op: Op, ins: &[i32], pins: &[String]) -> Result<i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::compiled::program;
 
     /// A gate program computes what the word evaluators compute, for every primitive (both
     /// polarities, two and three inputs, the mux by pin name in any order) and a Liberty

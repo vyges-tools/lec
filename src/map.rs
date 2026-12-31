@@ -55,9 +55,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bdd::Bdd;
-use crate::lec::{apply_op, func_bdd, gate_of, next_net, outside_edge_model, seq_cone, state_net, Cone, Design, Logic, Op, Src};
+use crate::lec::{apply_op, func_bdd, gate_of, next_net, outside_edge_model, seq_cone, state_net, Cone, Design, Logic, Src};
+#[cfg(feature = "sat")]
+use crate::lec::Op;
 use crate::liberty::{Dir, Lib};
 use crate::netlist::Netlist;
+#[cfg(feature = "sat")]
 use vyges_loom::liberty_func::Func;
 
 /// Simulated clock cycles; each cycle runs 64 input sequences at once (one per bit).
@@ -75,6 +78,7 @@ pub(crate) const FREE_ENABLE: &str = "<clock-gate enable>";
 /// fresh manager ([`chunked_keys`]).
 pub const BDD_LIMIT: usize = 1 << 20;
 
+mod compiled;
 #[cfg(feature = "sat")]
 pub mod equal;
 #[cfg(feature = "sat")]
@@ -134,6 +138,8 @@ pub struct SatEffort {
     pub bdd_proved: usize,
     /// `equal`: obligations settled only once equal nets inside the two cones were made one.
     pub swept: usize,
+    /// Tell on stderr how far the proof is (`equal --progress`).
+    pub tell: bool,
 }
 
 /// Unmatched golden x revised register pairs [`attribute`] compares by simulation at most.
@@ -509,6 +515,7 @@ fn input_word(name: &str, cycle: usize) -> u64 {
 }
 
 /// A `function` over 64 runs at once, `x[k]` standing for `pins[k]`.
+#[cfg(feature = "sat")]
 fn func_word(f: &Func, pins: &[String], x: &[u64]) -> u64 {
     match f {
         Func::Port(p) => x[pins.iter().position(|q| q == p).expect("logic_of keeps every named pin")],
@@ -522,6 +529,7 @@ fn func_word(f: &Func, pins: &[String], x: &[u64]) -> u64 {
 }
 
 /// A primitive over 64 runs at once (the rules of [`crate::lec::prim_value`]).
+#[cfg(feature = "sat")]
 fn prim_word(op: Op, pins: &[String], x: &[u64]) -> Result<u64, String> {
     let need = |n: usize| if x.len() == n { Ok(()) } else { Err(format!("primitive expected {n} input(s), got {}", x.len())) };
     if x.is_empty() {
@@ -602,48 +610,45 @@ fn simulate_defined(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<String>
         let mut known = vec![0u64; m.regs.len()];
         let mut sig = vec![Vec::with_capacity(CYCLES); m.regs.len()];
         let mut sig_known = vec![Vec::with_capacity(CYCLES); m.regs.len()];
-        let states: Vec<String> = c.regs.iter().map(|r| state_net(r)).collect();
-        let nexts: Vec<String> = c.regs.iter().map(|r| next_net(r)).collect();
-        let mut val: HashMap<&str, (u64, u64)> = HashMap::new();
+        let cs = compiled::Compiled::of(m)?;
+        let at: FxHashMap<&str, usize> = cs.reg_state.iter().enumerate().map(|(k, n)| (n.as_str(), k)).collect();
+        let reads: Vec<usize> = cs.states.iter().map(|n| at.get(n.as_str()).copied().ok_or_else(|| format!("no register has the state `{n}`"))).collect::<Result<_, _>>()?;
+        if let Some(k) = cs.next.iter().position(|n| matches!(n, compiled::In::Unknown)) {
+            return Err(format!("register `{}` has no next-state gate", m.regs[k].instance));
+        }
+        let freed: Vec<bool> = c.gates.iter().map(|g| free[mi].contains(&g.out)).collect();
+        let is_enable: Vec<bool> = c.gates.iter().map(|g| gate_of(&g.out).is_some()).collect();
+        let mut val: Vec<(u64, u64)> = Vec::with_capacity(c.gates.len());
+        let mut stack = Vec::new();
         for cycle in 0..CYCLES {
             val.clear();
-            // free inputs first, then the states over them (see `next_state_bdds`)
-            for (net, var) in &c.free {
-                val.insert(net.as_str(), (stim.word(var, cycle), !0));
-            }
-            for (k, s) in states.iter().enumerate() {
-                val.insert(s.as_str(), (state[k], known[k]));
+            let inputs: Vec<u64> = cs.frees.iter().map(|v| stim.word(v, cycle)).collect();
+            for k in 0..state.len() {
                 sig[k].push(state[k]);
                 sig_known[k].push(known[k]);
             }
-            for g in &c.gates {
-                let (x, kx): (Vec<u64>, Vec<u64>) = g
-                    .ins
-                    .iter()
-                    .map(|s| match s {
-                        Src::Net(n) => val.get(n.as_str()).copied().ok_or_else(|| format!("cone gate `{}` reads `{n}` before it is computed", g.out)),
-                        Src::Const(v) => Ok((if *v { !0 } else { 0 }, !0)),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .unzip();
+            let read = |i: compiled::In, val: &[(u64, u64)]| match i {
+                compiled::In::Const(v) => (if v { !0 } else { 0 }, !0),
+                compiled::In::Gate(g) => val[g],
+                compiled::In::State(s) => (state[reads[s]], known[reads[s]]),
+                compiled::In::Free(f) => (inputs[f], !0),
+                compiled::In::Unknown => (0, 0),
+            };
+            for (gi, g) in c.gates.iter().enumerate() {
                 // a freed clock-gate enable ([`simulate_freeing_stuck_enables`]): the shared random stream
-                let (y, ky) = if free[mi].contains(&g.out) {
+                let (y, ky) = if freed[gi] {
                     (stim.word(FREE_ENABLE, cycle), !0)
                 } else {
-                    ternary_word(&x, &kx, |x| match &g.logic {
-                        Logic::Prim(op) => prim_word(*op, &g.pins, x),
-                        Logic::Func(f) => Ok(func_word(f, &g.pins, x)),
-                    })?
+                    let (x, kx): (Vec<u64>, Vec<u64>) = cs.ins[gi].iter().map(|&i| read(i, &val)).unzip();
+                    ternary_word(&x, &kx, |x| compiled::run(&cs.prog[gi], x, &mut stack))
                 };
-                if y & ky != 0 && cycle >= RESET_CYCLES && gate_of(&g.out).is_some() {
+                if y & ky != 0 && cycle >= RESET_CYCLES && is_enable[gi] {
                     asserted.insert(g.out.as_str());
                 }
-                val.insert(g.out.as_str(), (y, ky));
+                val.push((y, ky));
             }
-            for (k, r) in c.regs.iter().enumerate() {
-                (state[k], known[k]) = val.get(nexts[k].as_str()).copied().ok_or_else(|| format!("register `{r}` has no next-state gate"))?;
-            }
+            let next: Vec<(u64, u64)> = cs.next.iter().map(|&i| read(i, &val)).collect();
+            (state, known) = next.into_iter().unzip();
         }
         out.push(sig.into_iter().zip(sig_known).collect());
         stuck_all.push(c.gates.iter().filter(|g| gate_of(&g.out).is_some() && !asserted.contains(g.out.as_str())).map(|g| g.out.clone()).collect());
@@ -654,6 +659,7 @@ fn simulate_defined(models: &[&Model], stim: &Stimulus, free: &[BTreeSet<String>
 /// Which registers of `m` load their own value of `held` whatever the inputs and the other
 /// registers are, as far as 64 random runs of [`CYCLES`] single steps can tell: `held[k]` is the
 /// value register `k` has now, `None` for one that may have any.
+#[cfg(feature = "sat")]
 pub(crate) fn keeps_held(m: &Model, stim: &Stimulus, held: &[Option<bool>]) -> Result<Vec<bool>, String> {
     let c = &m.cone;
     let fixed = |b: bool| if b { !0u64 } else { 0 };
@@ -698,25 +704,25 @@ const TERNARY_MAX: usize = 6;
 /// defined. A bit of the output is defined iff it is the same for EVERY value of the undefined
 /// inputs at that bit, found by evaluating every assignment of the inputs that have an undefined
 /// bit (exact per gate; a 1 on one input of an AND defines nothing, a 0 defines the output).
-fn ternary_word(x: &[u64], k: &[u64], eval: impl Fn(&[u64]) -> Result<u64, String>) -> Result<(u64, u64), String> {
+fn ternary_word(x: &[u64], k: &[u64], mut eval: impl FnMut(&[u64]) -> u64) -> (u64, u64) {
     let unk: Vec<usize> = (0..x.len()).filter(|&i| k[i] != !0).collect();
     if unk.is_empty() {
-        return Ok((eval(x)?, !0));
+        return (eval(x), !0);
     }
     let base: Vec<u64> = x.iter().zip(k).map(|(v, k)| v & k).collect();
     if unk.len() > TERNARY_MAX {
-        return Ok((eval(&base)?, k.iter().fold(!0, |a, b| a & b)));
+        return (eval(&base), k.iter().fold(!0, |a, b| a & b));
     }
-    let y0 = eval(&base)?;
+    let y0 = eval(&base);
     let mut diff = 0u64;
     let mut xs = base.clone();
     for a in 1u32..(1 << unk.len()) {
         for (j, &i) in unk.iter().enumerate() {
             xs[i] = if a >> j & 1 == 1 { base[i] | !k[i] } else { base[i] };
         }
-        diff |= eval(&xs)? ^ y0;
+        diff |= eval(&xs) ^ y0;
     }
-    Ok((y0, !diff))
+    (y0, !diff)
 }
 
 /// A register's candidate signature from its simulated values `v` and where they are defined `k`
@@ -2043,14 +2049,14 @@ mod tests {
     /// selected input's definedness.
     #[test]
     fn a_gate_output_is_defined_only_where_every_undefined_input_agrees() {
-        let and = |x: &[u64]| -> Result<u64, String> { Ok(x[0] & x[1]) };
+        let and = |x: &[u64]| x[0] & x[1];
         // bit 0: a=0 defined, b undefined -> defined 0; bit 1: a=1, b undefined -> undefined
-        assert_eq!(ternary_word(&[0b10, 0], &[!0, !0b11], and).unwrap().1 & 0b11, 0b01);
-        let xor = |x: &[u64]| -> Result<u64, String> { Ok(x[0] ^ x[1]) };
-        assert_eq!(ternary_word(&[0, 0], &[!0, !1], xor).unwrap().1 & 1, 0);
-        let mux = |x: &[u64]| -> Result<u64, String> { Ok((x[2] & x[1]) | (!x[2] & x[0])) };
+        assert_eq!(ternary_word(&[0b10, 0], &[!0, !0b11], and).1 & 0b11, 0b01);
+        let xor = |x: &[u64]| x[0] ^ x[1];
+        assert_eq!(ternary_word(&[0, 0], &[!0, !1], xor).1 & 1, 0);
+        let mux = |x: &[u64]| (x[2] & x[1]) | (!x[2] & x[0]);
         // select 1 picks the defined input 1; the undefined input 0 does not matter
-        let (y, k) = ternary_word(&[0, 1, 1], &[!1, !0, !0], mux).unwrap();
+        let (y, k) = ternary_word(&[0, 1, 1], &[!1, !0, !0], mux);
         assert_eq!((y & 1, k & 1), (1, 1));
     }
 

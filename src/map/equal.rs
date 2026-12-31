@@ -134,16 +134,21 @@ pub const CONFLICTS: i32 = PAIR_CONFLICTS;
 /// random, the first moves and the second stands still, and two equal registers are never even
 /// candidates. The first attempt is left out when only one design has such gates.
 pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32) -> Result<EqualReport, String> {
-    let (rep, freed) = attempt(golden, revised, lib, holds, conflicts, true)?;
+    equal_told(golden, revised, lib, holds, conflicts, false)
+}
+
+/// [`equal`], telling on stderr how far the proof is when `tell`.
+pub fn equal_told(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32, tell: bool) -> Result<EqualReport, String> {
+    let (rep, freed) = attempt(golden, revised, lib, holds, (conflicts, tell), true)?;
     if freed && rep.verdict == Verdict::NotProved {
-        return Ok(attempt(golden, revised, lib, holds, conflicts, false)?.0);
+        return Ok(attempt(golden, revised, lib, holds, (conflicts, tell), false)?.0);
     }
     Ok(rep)
 }
 
 /// The thin sequence: models with the outputs in them, candidates, proof, resets, verdict. Also
 /// whether the candidates come from a simulation with clock gates driven at random.
-fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32, free: bool) -> Result<(EqualReport, bool), String> {
+fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (conflicts, tell): (i32, bool), free: bool) -> Result<(EqualReport, bool), String> {
     if lib.cells.is_empty() {
         return Err("no cells in the Liberty".into());
     }
@@ -161,7 +166,7 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, con
     }
     let (mut classes, mut inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
     join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
-    let mut sat = SatEffort::default();
+    let mut sat = SatEffort { tell, ..SatEffort::default() };
     join_only_constants(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed, conflicts, &mut sat)?;
     let candidates = classes.clone();
     let mut rounds = 0;

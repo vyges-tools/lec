@@ -11,7 +11,8 @@
 //! decision diagram may give up on them; this takes time that is known before ([`WORK`]) and no memory.
 use rustc_hash::FxHashMap;
 
-use super::{Compiled, In, Ins};
+use super::{Compiled, In};
+use crate::map::compiled::Ins;
 use crate::map::{ClassOf, RegId};
 
 /// Inputs the nets of one group may read together: 2^28 values are 2^22 words of 64.
@@ -60,7 +61,7 @@ fn value(i: In, cs: &Compiled, co: &ClassOf, leaves: &mut FxHashMap<Leaf, u32>) 
             (class, neg) => ((class, String::new()), neg),
         },
         In::Free(f) => ((usize::MAX, cs.frees[f].clone()), false),
-        In::Gate(_) => return None,
+        In::Gate(_) | In::Unknown => return None,
     };
     let next = leaves.len() as u32;
     Some(Value::Leaf(*leaves.entry(leaf).or_insert(next), neg))
