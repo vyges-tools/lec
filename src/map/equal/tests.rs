@@ -57,6 +57,21 @@ fn a_design_that_never_wakes_is_taken_apart_at_random() {
     let short = chain("q");
     let r = run(&ports, &format!("{g}{}BUF u(.A(p11),.Y(y));", chain("p")), &format!("{g}{short}BUF u(.A(q10),.Y(y));"));
     assert_ne!(r.verdict, Verdict::Equal, "{r:?}");
+    // and the report says that the simulation never moved a register of either
+    assert_eq!((r.still, r.mostly_still()), ((12, 12), true), "{r:?}");
+}
+
+/// A design that runs: nothing stands still. One whose registers are all proved constant stands still
+/// for a reason, and that is not held against the simulation.
+#[test]
+fn registers_that_move_or_are_constant_do_not_count_as_a_simulation_that_stands_still() {
+    let moving = "wire q;\nDFR r(.CK(clk),.RESET_B(rn),.D(d),.Q(q));\nDFR s(.CK(clk),.RESET_B(rn),.D(q),.Q(y));";
+    let r = run("clk,rn,d", moving, "DFR r(.CK(clk),.RESET_B(rn),.D(d),.Q(y));");
+    assert_ne!(r.verdict, Verdict::Equal);
+    assert_eq!((r.still, r.mostly_still()), ((0, 0), false), "{r:?}");
+    let constant = "DFR k(.CK(clk),.RESET_B(rn),.D(y),.Q(y));";
+    let r = run("clk,rn,d", constant, constant);
+    assert_eq!((r.verdict, r.still, r.mostly_still()), (Verdict::Equal, (1, 1), false), "{r:?}");
 }
 
 /// A register held at 1 is not one held at 0.

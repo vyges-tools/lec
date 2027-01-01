@@ -988,6 +988,11 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         if rep.latches != (0, 0) { format!("; {} and {} latch(es)", rep.latches.0, rep.latches.1) } else { String::new() }
     );
     vyges_events::emit(&Event::new("vyges-lec", sev, format!("{word} {head}")).with_code(code));
+    let still = format!("{} and {} register(s) never changed in the {} cycles of the simulation", rep.still.0, rep.still.1, vyges_lec::map::CYCLES);
+    if rep.verdict != eq::Verdict::Equal && rep.mostly_still() {
+        let msg = format!("{still}: it says little about this design, neither which registers belong together nor that no difference was seen. If a long count stands before them, hold a short one with --hold NET=VALUE: that acts on the simulation only, the proof keeps every input free");
+        vyges_events::emit(&Event::new("vyges-lec", Severity::Warn, msg).with_code("LEC-SIM-STILL"));
+    }
     let regs = |v: &[RegName]| v.iter().map(|x| format!("{} {}", if x.side == Side::Golden { "golden" } else { "revised" }, x.name)).collect::<Vec<_>>();
     let pairs = |v: &[(String, String)]| v.iter().map(|(a, b)| format!("{a} ~ {b}")).collect::<Vec<_>>();
     let stops: Vec<String> = rep.frontier.iter().map(|s| format!("{} {}: reads {} without a partner{}", if s.revised { "revised" } else { "golden" }, s.net, s.reads_alone, if s.had_candidate { ", told apart by the proof" } else { ", told apart in simulation" })).collect();
@@ -1012,7 +1017,7 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         let rows: Vec<String> = lists.iter().map(|(k, v)| format!("  \"{k}\": {},\n", list(v))).collect();
         let resets: Vec<String> = rep.reset_inputs.iter().map(|(n, v)| format!("{}: {}", json_str(n), u8::from(*v))).collect();
         format!(
-            "{{\n  \"verdict\": \"{}\",\n  \"equal\": {},\n  \"proved\": {},\n  \"unproved\": {{{}}},\n  \"golden_registers\": {},\n  \"revised_registers\": {},\n  \"golden_constant\": {},\n  \"revised_constant\": {},\n  \"made_clocks\": {},\n{}  \"reset_inputs\": {{{}}},\n  \"rounds\": {}\n}}\n",
+            "{{\n  \"verdict\": \"{}\",\n  \"equal\": {},\n  \"proved\": {},\n  \"unproved\": {{{}}},\n  \"golden_registers\": {},\n  \"revised_registers\": {},\n  \"golden_constant\": {},\n  \"revised_constant\": {},\n  \"golden_still\": {},\n  \"revised_still\": {},\n  \"made_clocks\": {},\n{}  \"reset_inputs\": {{{}}},\n  \"rounds\": {}\n}}\n",
             match rep.verdict {
                 eq::Verdict::Equal => "equal",
                 eq::Verdict::Different => "different",
@@ -1025,6 +1030,8 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
             rep.registers.1,
             rep.constant.0,
             rep.constant.1,
+            rep.still.0,
+            rep.still.1,
             rep.made_clocks,
             rows.concat(),
             resets.join(", "),
@@ -1048,6 +1055,9 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
         }
         for (n, v) in &rep.reset_inputs {
             s += &format!("  reset input {n}  (simulation holds it active first, then at {})\n", u8::from(*v));
+        }
+        if rep.still != (0, 0) {
+            s += &format!("  {still}\n");
         }
         if rep.alone != (0, 0) {
             s += &format!("  {} and {} register(s) without a partner\n", rep.alone.0, rep.alone.1);

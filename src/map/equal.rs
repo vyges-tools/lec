@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::sat::{refine_once, refine_sat_with, RoundSolver, PAIR_CONFLICTS};
-use super::{never, attribute, candidate_classes, class_index, keeps_held, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
+use super::{never, attribute, candidate_classes, class_index, keeps_held, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST, RESET_CYCLES};
 use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
@@ -92,6 +92,9 @@ pub struct EqualReport {
     pub registers: (usize, usize),
     /// Registers proved constant after reset, per design.
     pub constant: (usize, usize),
+    /// Registers that never changed in the simulation after reset, in any run ([`stands_still`]),
+    /// per design, the constant ones among them.
+    pub still: (usize, usize),
     /// The inputs that clock registers, and how many clocks the golden design makes itself.
     pub clocks: BTreeSet<String>,
     pub made_clocks: usize,
@@ -124,6 +127,26 @@ pub struct EqualReport {
 
 /// How many registers of [`EqualReport::frontier`] are kept.
 const FRONTIER: usize = 40;
+
+impl EqualReport {
+    /// Did most registers stand still in the simulation, beyond those proved constant? Then it
+    /// proposed next to nothing for what they drive, and "no difference seen in simulation" says
+    /// nothing either.
+    ///
+    /// 🔑 A start-up that counts to a number given on the inputs: random inputs ask for a count far
+    /// beyond the [`CYCLES`] simulated, and everything behind it waits. A shorter count, held in
+    /// the simulation only, lets it run.
+    #[must_use]
+    pub fn mostly_still(&self) -> bool {
+        let most = |still: usize, constant: usize, all: usize| 2 * still.saturating_sub(constant) > all;
+        most(self.still.0, self.constant.0, self.registers.0) || most(self.still.1, self.constant.1, self.registers.1)
+    }
+}
+
+/// A register's signature that has one value per run from the end of reset on.
+fn stands_still(sig: &[u64]) -> bool {
+    sig.iter().skip(RESET_CYCLES).zip(sig.iter().skip(RESET_CYCLES + 1)).all(|(a, b)| a == b)
+}
 
 /// The conflicts one obligation may take when the caller says nothing.
 pub const CONFLICTS: i32 = PAIR_CONFLICTS;
@@ -201,6 +224,10 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (co
     } else {
         freed = none;
     }
+    let still = [0, 1].map(|m: usize| {
+        let real = |r: &RegName| r.instance != ZERO && !r.instance.ends_with(OUTPUT);
+        owned[m].regs.iter().zip(&sigs[m]).filter(|(r, s)| real(r) && stands_still(s)).count()
+    });
     let (mut classes, mut inv) = candidate_classes(&[&owned[0], &owned[1]], &sigs);
     join_namesakes(&[&owned[0], &owned[1]], &[golden, revised].map(|n| register_nets(n, lib)), &mut classes, &mut inv, &stim, &freed)?;
     let mut sat = SatEffort { tell, ..SatEffort::default() };
@@ -254,6 +281,7 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (co
     (rep.resets, rep.undriven, rep.cut, rep.rounds, rep.sat) = (resets, undriven, cut, rounds, sat);
     rep.reset_inputs = stim.held.into_iter().collect();
     rep.never_held = never_held;
+    rep.still = (still[0], still[1]);
     Ok(Some((rep, freed.iter().any(|f| !f.is_empty()))))
 }
 
@@ -405,7 +433,7 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
         alone: (0, 0),
         rounds: 0,
         sat: SatEffort::default(),
-        reset_inputs: Vec::new(), never_held: 0,
+        reset_inputs: Vec::new(), never_held: 0, still: (0, 0),
     }
 }
 

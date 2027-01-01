@@ -144,6 +144,9 @@ vyges-lec equal rtl_netlist.v synthesised.v --lib cells.lib --fail-on-diff
 - **Where a proof stops**: `stops at` lists the registers without a partner, by the net each one
   drives, those first whose inputs all have one: there the two designs differ, or a fact about the
   reachable states is missing. `apart` lists registers of one name whose values differ in simulation.
+- **How much the simulation saw**: registers that never changed in it are counted (`golden_still`, `revised_still`), and when they are most of a design that is not proved equal, a warning says so
+  (`LEC-SIM-STILL`): partners are then guessed from next to nothing, and "no difference seen in simulation" means as little. Usual cause: a long count given on the inputs, which random values make longer
+  still. `--hold NET=VALUE` gives the simulation a short one; the proof keeps every input free.
 - `--conflicts N` gives the solver more effort for one obligation (wide comparators, multipliers).
 - What the solver does not settle at once is asked again from the inputs up: nets inside the two cones that
   carry the same value are proved equal first and made one (SAT sweeping). Decision diagrams come after that,
