@@ -56,11 +56,12 @@ fn random(v: &Var, k: u64) -> u64 {
 }
 
 impl<'m> Sweep<'m> {
-    pub(super) fn new(models: &[&'m Model], sim: &[Compiled], class_of: &[ClassOf]) -> Sweep<'m> {
+    pub(super) fn new(models: &[&'m Model], sim: &[Compiled], class_of: &[ClassOf], never: &[[(usize, bool); 2]]) -> Sweep<'m> {
         let mut s = Sweep { sig: models.iter().map(|m| vec![(0, false); m.cone.gates.len()]).collect(), ..Sweep::empty(models.len()) };
         for k in 0..RANDOM_WORDS {
             s.simulate(models, sim, class_of, &|v| random(v, k));
         }
+        super::say_never(never, &mut s.cnf, &mut s.vars);
         s
     }
 

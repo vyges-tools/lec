@@ -107,13 +107,18 @@ fn split_at_random(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<Re
             }
         };
         let next: Vec<Vec<u64>> = models.iter().zip(sim).zip(&class_of).map(|((m, cs), co)| evaluate(m, cs, co, &word).1).collect();
+        // states that are never reached tell nothing apart
+        let real = never_of(models, &class_of).iter().fold(!0u64, |w, pair| {
+            let [x, y] = pair.map(|(c, v)| { let w = word(&Var::Class(c)); if v { w } else { !w } });
+            w & !(x & y)
+        });
         let mut out: Vec<Vec<RegId>> = Vec::with_capacity(classes.len());
         for cl in classes.iter() {
             // the parts in order of their first member, as the solver leaves them
             let from = out.len();
             let mut part: FxHashMap<u64, usize> = FxHashMap::default();
             for &r in cl {
-                let w = if inv[r.0][r.1] { !next[r.0][r.1] } else { next[r.0][r.1] };
+                let w = real & if inv[r.0][r.1] { !next[r.0][r.1] } else { next[r.0][r.1] };
                 let p = *part.entry(w).or_insert_with(|| {
                     out.push(Vec::new());
                     out.len() - 1
@@ -149,6 +154,7 @@ pub(crate) fn refine_once(models: &[&Model], classes: &mut Vec<Vec<RegId>>, inv:
 #[allow(clippy::too_many_arguments)]
 fn sat_round(models: &[&Model], sim: &[Compiled], classes: &mut Vec<Vec<RegId>>, active: &[bool], class_of: &[ClassOf], (limit, plain): (i32, bool), undecided: &mut Vec<RegId>, effort: &mut SatEffort) -> Result<Vec<RegId>, String> {
     let mut rs = RoundSolver::with(models.len(), limit, plain);
+    rs.rule_out(models, class_of);
     let mut sims = Signatures::new(models);
     let mut parts_of: Vec<Option<Vec<Vec<RegId>>>> = vec![None; classes.len()];
     // for `equal` the classes with an obligation the solver does not settle quickly wait until all
@@ -380,6 +386,36 @@ fn resimulate_counter_examples(models: &[&Model], sim: &[Compiled], class_of: &[
     Ok(())
 }
 
+/// Per pair of [`super::never`], the two classes and the values these never have together. A pair
+/// that one class of constants makes true by itself is left out.
+fn never_of(models: &[&Model], class_of: &[ClassOf]) -> Vec<[(usize, bool); 2]> {
+    let mut out = Vec::new();
+    for (m, co) in models.iter().zip(class_of) {
+        for n in &m.never {
+            let side = |k: usize, v: bool| co.get(&state_net(&m.regs[k].instance)).map(|&(c, neg)| (c, v != neg));
+            if let (Some(a), Some(b)) = (side(n.a, n.va), side(n.b, n.vb)) {
+                // the constant's class reads 0
+                if a.0 != super::CONST && b.0 != super::CONST {
+                    out.push([a, b]);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn say_never(never: &[[(usize, bool); 2]], cnf: &mut Cnf, vars: &mut FxHashMap<Var, i32>) {
+    for pair in never {
+        let clause = pair.map(|(c, v)| {
+            let x = *vars.entry(Var::Class(c)).or_insert_with(|| cnf.fresh());
+            if v { -x } else { x }
+        });
+        cnf.clauses.push(clause.to_vec());
+    }
+}
+
 /// A CNF input variable: a class's value this round, or a free input by its variable name. Two
 /// kinds, so no input name can alias a class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -415,6 +451,8 @@ pub(crate) struct RoundSolver<'m> {
     sweep: Option<sweep::Sweep<'m>>,
     /// obligations since the solver was last recycled
     calls: usize,
+    /// values of two classes that never stand together ([`Self::rule_out`])
+    never: Vec<[(usize, bool); 2]>,
 }
 
 /// ABC recycles its sweeping solver (`Cec_ManSatSolverRecycle`) once it holds more than
@@ -442,13 +480,21 @@ impl<'m> RoundSolver<'m> {
 
     pub(crate) fn with(models: usize, limit: i32, plain: bool) -> RoundSolver<'m> {
         let sat = if plain { cadical::Solver::with_config("plain").unwrap_or_else(|_| cadical::Solver::new()) } else { cadical::Solver::new() };
-        RoundSolver { cnf: Cnf::new(), sent: 0, sat, vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, plain, quick: false, sweep: None, calls: 0 }
+        RoundSolver { cnf: Cnf::new(), sent: 0, sat, vars: FxHashMap::default(), lit: vec![FxHashMap::default(); models], limit, plain, quick: false, sweep: None, calls: 0, never: Vec::new() }
     }
 
     /// A fresh solver and CNF, every literal forgotten (ABC `Cec_ManSatSolverRecycle`): the next
     /// obligation encodes its cones again.
     fn recycle(&mut self) {
-        *self = RoundSolver { quick: self.quick, sweep: self.sweep.take(), ..RoundSolver::with(self.lit.len(), self.limit, self.plain) };
+        *self = RoundSolver { quick: self.quick, sweep: self.sweep.take(), never: std::mem::take(&mut self.never), ..RoundSolver::with(self.lit.len(), self.limit, self.plain) };
+        say_never(&self.never, &mut self.cnf, &mut self.vars);
+    }
+
+    /// Told once a round, before the first obligation: what the models' registers never hold together
+    /// ([`super::never`]), of the classes that stand for them.
+    pub(crate) fn rule_out(&mut self, models: &[&Model], class_of: &[ClassOf]) {
+        self.never = never_of(models, class_of);
+        say_never(&self.never, &mut self.cnf, &mut self.vars);
     }
 
     /// One obligation: `h` and `m` load different values (each complemented when inverted in its
@@ -483,7 +529,8 @@ impl<'m> RoundSolver<'m> {
         if self.quick || !matches!(first, Ok(Outcome::GaveUp)) {
             return first;
         }
-        let sweep = self.sweep.get_or_insert_with(|| sweep::Sweep::new(models, sim, class_of));
+        let never = &self.never;
+        let sweep = self.sweep.get_or_insert_with(|| sweep::Sweep::new(models, sim, class_of, never));
         let swept = sweep.prove(models, sim, h, m, class_of, limit.min(PAIR_CONFLICTS))?;
         if !matches!(swept, Outcome::GaveUp) {
             effort.swept += 1;

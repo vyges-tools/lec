@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::sat::{refine_once, refine_sat_with, RoundSolver, PAIR_CONFLICTS};
-use super::{attribute, candidate_classes, class_index, keeps_held, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
+use super::{never, attribute, candidate_classes, class_index, keeps_held, model_with, next_net, report, simulate, simulate_defined, split_by_clock, Model, Naming, Polarity, Refine, RegId, RegName, SatEffort, Side, SimHolds, Stimulus, CONST};
 use crate::lec::{state_net, Cone, Design, Gate, Logic, Op, Src, LATCH, MADE};
 use crate::liberty::Lib;
 use crate::netlist::Netlist;
@@ -118,6 +118,8 @@ pub struct EqualReport {
     pub rounds: usize,
     pub sat: SatEffort,
     pub reset_inputs: Vec<(String, bool)>,
+    /// Pairs of values of small state registers proved never to occur, and used ([`super::never`]).
+    pub never_held: usize,
 }
 
 /// How many registers of [`EqualReport::frontier`] are kept.
@@ -126,8 +128,10 @@ const FRONTIER: usize = 40;
 /// The conflicts one obligation may take when the caller says nothing.
 pub const CONFLICTS: i32 = PAIR_CONFLICTS;
 
-/// Two attempts at most: with the clock gates that random inputs never open driven at random, so
-/// that what is behind them moves ([`super::simulate_freeing_stuck_enables`]), then without.
+/// Three attempts at most, each only when the one before left something open: with the clock gates
+/// that random inputs never open driven at random, so that what is behind them moves
+/// ([`super::simulate_freeing_stuck_enables`]), then without, then with what small state registers
+/// never hold proved first ([`super::never`]).
 ///
 /// 🔑 A design whose clocks were gated by the synthesizer against the one it came from: the gate
 /// has an enable to drive, the register that holds through its own multiplexer has none. Driven at
@@ -139,16 +143,35 @@ pub fn equal(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, c
 
 /// [`equal`], telling on stderr how far the proof is when `tell`.
 pub fn equal_told(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, conflicts: i32, tell: bool) -> Result<EqualReport, String> {
-    let (rep, freed) = attempt(golden, revised, lib, holds, (conflicts, tell), true)?;
+    let run = |how: Attempt| attempt(golden, revised, lib, holds, (conflicts, tell), how);
+    let Some((mut rep, freed)) = run(Attempt::GatesFreed)? else { return Err("no attempt was made".into()) };
     if freed && rep.verdict == Verdict::NotProved {
-        return Ok(attempt(golden, revised, lib, holds, (conflicts, tell), false)?.0);
+        if let Some((again, _)) = run(Attempt::AsSimulated)? {
+            rep = again;
+        }
+    }
+    if rep.verdict == Verdict::NotProved {
+        if let Some((last, _)) = run(Attempt::StatesProved)? {
+            if last.verdict == Verdict::Equal || last.proved > rep.proved {
+                rep = last;
+            }
+        }
     }
     Ok(rep)
 }
 
+/// What an attempt does beyond the plain proof ([`equal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    GatesFreed,
+    AsSimulated,
+    StatesProved,
+}
+
 /// The thin sequence: models with the outputs in them, candidates, proof, resets, verdict. Also
-/// whether the candidates come from a simulation with clock gates driven at random.
-fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (conflicts, tell): (i32, bool), free: bool) -> Result<(EqualReport, bool), String> {
+/// whether the candidates come from a simulation with clock gates driven at random. `None`: this
+/// attempt has nothing that the plain one had not.
+fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (conflicts, tell): (i32, bool), how: Attempt) -> Result<Option<(EqualReport, bool)>, String> {
     if lib.cells.is_empty() {
         return Err("no cells in the Liberty".into());
     }
@@ -158,8 +181,22 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (co
     let made: Vec<Vec<super::Clock>> = owned.iter().map(|m| m.clock.clone()).collect();
     let stim = Stimulus::of(&[&g, &r]).with(holds);
     let none = vec![BTreeSet::new(); 2];
+    let mut never_held = 0;
+    if how == Attempt::StatesProved {
+        let nets = [golden, revised].map(|n| register_nets(n, lib));
+        for (m, net) in owned.iter_mut().zip(&nets) {
+            m.never = never::of(m, net, &stim, conflicts)?;
+            never_held += m.never.len();
+        }
+        if tell {
+            eprintln!("  .. {never_held} pair(s) of values that small state registers never hold");
+        }
+        if never_held == 0 {
+            return Ok(None);
+        }
+    }
     let (mut sigs, mut freed) = simulate(&[&owned[0], &owned[1]], &stim, &none)?;
-    if free && freed.iter().all(|f| !f.is_empty()) {
+    if how == Attempt::GatesFreed && freed.iter().all(|f| !f.is_empty()) {
         (sigs, _) = simulate(&[&owned[0], &owned[1]], &stim, &freed)?;
     } else {
         freed = none;
@@ -216,7 +253,8 @@ fn attempt(golden: &Netlist, revised: &Netlist, lib: &Lib, holds: &SimHolds, (co
     rep.undecided = undecided.iter().map(|r| models[r.0].regs[r.1].clone()).collect();
     (rep.resets, rep.undriven, rep.cut, rep.rounds, rep.sat) = (resets, undriven, cut, rounds, sat);
     rep.reset_inputs = stim.held.into_iter().collect();
-    Ok((rep, freed.iter().any(|f| !f.is_empty())))
+    rep.never_held = never_held;
+    Ok(Some((rep, freed.iter().any(|f| !f.is_empty()))))
 }
 
 /// One design's model with its outputs as registers and, in the golden one, the constant.
@@ -367,7 +405,7 @@ fn outputs(models: &[&Model], classes: &[Vec<RegId>], inv: &super::Polarity) -> 
         alone: (0, 0),
         rounds: 0,
         sat: SatEffort::default(),
-        reset_inputs: Vec::new(),
+        reset_inputs: Vec::new(), never_held: 0,
     }
 }
 
@@ -472,7 +510,8 @@ fn join_namesakes(models: &[&Model], net: &[HashMap<String, String>; 2], classes
 
 /// A register without reset that only ever loads one value (a byte enable that is always on, passed
 /// from stage to stage) is that constant from its first load on, and synthesis may fold it away.
-/// When the simulation never loads it, it looks like every other register that was never written.
+/// When the simulation never loads it, it looks like every other register that was never written;
+/// when it does, the register is undefined at the start and so looks unlike the constant.
 /// Those without a namesake join the constant's class, all that are proved to keep the value while
 /// all of them have it; what they hold at power-up is taken as it is for a pair of registers
 /// without reset.
@@ -484,10 +523,12 @@ fn join_only_constants(models: &[&Model], net: &[HashMap<String, String>; 2], cl
     let (raw, _) = simulate_defined(models, stim, freed)?;
     let mut joins: BTreeMap<RegId, bool> = BTreeMap::new();
     for (m, model) in models.iter().enumerate() {
-        let lone = |k: usize| !added(model, k) && raw[m][k].1.iter().all(|w| *w == 0) && name(m, k).is_some_and(|n| !names[1 - m].contains(n));
+        let lone = |k: usize| !added(model, k) && name(m, k).is_some_and(|n| !names[1 - m].contains(n));
         let lone: Vec<bool> = (0..model.regs.len()).map(lone).collect();
         for value in [true, false] {
-            let mut held: Vec<Option<bool>> = lone.iter().map(|l| l.then_some(value)).collect();
+            // never the other value where the runs do load it: the stages behind rest on it
+            let only = |k: usize| raw[m][k].0.iter().zip(&raw[m][k].1).all(|(v, known)| (if value { !v } else { *v }) & known == 0);
+            let mut held: Vec<Option<bool>> = (0..lone.len()).map(|k| (lone[k] && only(k)).then_some(value)).collect();
             while held.iter().any(Option::is_some) {
                 let keeps = keeps_held(model, stim, &held)?;
                 let mut left = false;

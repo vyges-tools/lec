@@ -1159,6 +1159,7 @@ pub(crate) fn endpoints(g: &Design, r: &Design) -> Endpoints {
 /// One gate of a cone: the net it drives, its logic, and its input pins with their sources (nets or
 /// ties), in the cell's pin order (the order `build` applies them in).
 #[cfg_attr(not(feature = "abc"), allow(dead_code))]
+#[derive(Clone)]
 pub(crate) struct Gate {
     pub out: String,
     pub logic: Logic,
@@ -1170,7 +1171,7 @@ pub(crate) struct Gate {
 /// gate after the gates driving its inputs), and the free inputs (primary inputs, undriven nets,
 /// register outputs) the cone reads, as net -> the variable `build` names it.
 #[cfg_attr(not(feature = "abc"), allow(dead_code))]
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Cone {
     pub gates: Vec<Gate>,
     pub free: BTreeMap<String, String>,

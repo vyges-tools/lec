@@ -1043,6 +1043,9 @@ fn equal(args: &[String], g: &netlist::Netlist, r: &netlist::Netlist, lib: &Lib)
                 s += &format!("  {:<11} {x}\n", k.replace('_', " "));
             }
         }
+        if rep.never_held > 0 {
+            s += &format!("  states      {} pair(s) of values that small state registers never hold, proved first\n", rep.never_held);
+        }
         for (n, v) in &rep.reset_inputs {
             s += &format!("  reset input {n}  (simulation holds it active first, then at {})\n", u8::from(*v));
         }

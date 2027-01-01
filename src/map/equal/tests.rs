@@ -313,6 +313,83 @@ fn registers_that_only_load_a_constant_are_that_constant() {
     assert_eq!(run(&head, &golden("1'b0"), folded).verdict, Verdict::NotProved);
 }
 
+/// The first of two such registers is loaded in simulation, always with 1, the second never: the
+/// second is a constant only because the first is one. Loaded with an input, neither is.
+#[test]
+fn a_loaded_register_hands_its_constant_on() {
+    let ins: Vec<String> = (0..24).map(|i| format!("i{i}")).collect();
+    let mut and = String::new();
+    let mut last = "i0".to_string();
+    for (k, i) in ins.iter().enumerate().skip(1) {
+        and += &format!("wire e{k};\nAND2 g{k}(.A({last}),.B({i}),.Y(e{k}));\n");
+        last = format!("e{k}");
+    }
+    let hold = |r: &str, q: &str, d: &str, e: &str| format!("wire {q},n{r},a{r},b{r},c{r};\nINV v{r}(.A({e}),.Y(n{r}));\nAND2 x{r}(.A({e}),.B({d}),.Y(a{r}));\nAND2 z{r}(.A(n{r}),.B({q}),.Y(b{r}));\nOR2 o{r}(.A(a{r}),.B(b{r}),.Y(c{r}));\nDFF {r}(.CK(clk),.D(c{r}),.Q({q}));\n");
+    let head = format!("clk,d,{}", ins.join(","));
+    let golden = |first: &str| format!("{and}{}{}AND2 u(.A(d),.B(q2),.Y(y));", hold("r1", "q1", first, "i0"), hold("r2", "q2", "q1", &last));
+    let folded = "BUF u(.A(d),.Y(y));";
+    assert_eq!(run(&head, &golden("1'b1"), folded).verdict, Verdict::Equal);
+    assert_eq!(run(&head, folded, &golden("1'b1")).verdict, Verdict::Equal, "in either design");
+    assert_ne!(run(&head, &golden("d"), folded).verdict, Verdict::Equal);
+    assert_ne!(run(&head, &golden("1'b0"), folded).verdict, Verdict::Equal);
+}
+
+/// 🔑 A state register that goes 0, 2, 3, 0 never holds 1, and synthesis drops what would happen there
+/// ("bit 0" stands for "state 3"). Register by register the two differ in state 1; equal all the same.
+/// With a way into state 1 they are not, and with a state 3 read for a state 2 neither.
+#[test]
+fn a_state_never_reached_makes_no_difference() {
+    // s1' = !(s1 & s0), s0' = s1 & !s0; with a way into 1: s0' also from state 3, when d
+    let states = |into_1: bool| {
+        let d0 = if into_1 { "OR2 j(.A(h),.B(w),.Y(d0));\nAND2 k(.A(a3),.B(d),.Y(w));\n" } else { "BUF j(.A(h),.Y(d0));\n" };
+        format!("wire s0,s1,n0,a3,b,d0,h,w;\nINV i0(.A(s0),.Y(n0));\nAND2 g1(.A(s0),.B(s1),.Y(a3));\nINV i1(.A(a3),.Y(b));\nAND2 g0(.A(s1),.B(n0),.Y(h));\n{d0}DFR \\st[0] (.CK(clk),.RESET_B(rn),.D(d0),.Q(\\st[0] ));\nDFR \\st[1] (.CK(clk),.RESET_B(rn),.D(b),.Q(\\st[1] ));\nBUF q0(.A(\\st[0] ),.Y(s0));\nBUF q1(.A(\\st[1] ),.Y(s1));\n")
+    };
+    // a count that toggles in state 3, kept in a register so that the states reach it
+    let count = |on: &str| format!("wire t,x;\nXOR2 c0(.A(t),.B({on}),.Y(x));\nDFR c(.CK(clk),.RESET_B(rn),.D(x),.Q(t));\nAND2 u(.A(t),.B(d),.Y(y));");
+    let full = |into_1: bool| format!("{}wire on;\nAND2 a(.A(s0),.B(s1),.Y(on));\n{}", states(into_1), count("on"));
+    let short = |into_1: bool| format!("{}{}", states(into_1), count("s0"));
+    let ins = "clk,rn,d";
+    let good = run(ins, &short(false), &full(false));
+    assert_eq!(good.verdict, Verdict::Equal, "{good:?}");
+    assert_eq!(run(ins, &full(false), &short(false)).verdict, Verdict::Equal, "in either design");
+    assert_ne!(run(ins, &short(true), &full(true)).verdict, Verdict::Equal, "state 1 is reached");
+    assert_ne!(run(ins, &format!("{}{}", states(false), count("s1")), &full(false)).verdict, Verdict::Equal, "state 2 counts too");
+}
+
+/// ⛔ That the simulation never shows a code proves nothing: one entered only while 24 inputs are high is
+/// dropped by the proof, and the two designs that differ there are not equal. What another bank is
+/// proved never to hold is used all the same.
+#[test]
+fn a_state_reached_once_in_a_blue_moon_counts() {
+    let ins: Vec<String> = (0..24).map(|i| format!("i{i}")).collect();
+    let mut rare = String::new();
+    let mut last = "i0".to_string();
+    for (k, i) in ins.iter().enumerate().skip(1) {
+        rare += &format!("wire e{k};\nAND2 g{k}(.A({last}),.B({i}),.Y(e{k}));\n");
+        last = format!("e{k}");
+    }
+    // a bank `b` going 0, 2, 3, 0, from 3 to 1 while `to_1` is high, its bit 0 kept upside down when
+    // `turned`; `on` in state 3, or when bit 0 is set, and in state 0 while `odd` is high; a count of it
+    let bank = |b: &str, to_1: &str, short: bool, turned: bool, odd: &str| {
+        let on = if short { format!("BUF {b}n(.A({b}v),.Y({b}o3));\n") } else { format!("AND2 {b}n(.A({b}v),.B(\\{b}[1] ),.Y({b}o3));\n") };
+        let bit = if turned {
+            format!("INV {b}vi(.A(\\{b}[0] ),.Y({b}v));\nINV {b}di(.A({b}d),.Y({b}dn));\nDFS \\{b}r0 (.CK(clk),.SET_B(rn),.D({b}dn),.Q(\\{b}[0] ));\n")
+        } else {
+            format!("BUF {b}vi(.A(\\{b}[0] ),.Y({b}v));\nDFR \\{b}r0 (.CK(clk),.RESET_B(rn),.D({b}d),.Q(\\{b}[0] ));\n")
+        };
+        format!("wire {b}n0,{b}n1,{b}a3,{b}b,{b}h,{b}w,{b}d,{b}dn,{b}v,{b}o3,{b}s0,{b}od,{b}on,{b}t,{b}x;\nINV {b}1(.A({b}v),.Y({b}n0));\nAND2 {b}2(.A({b}v),.B(\\{b}[1] ),.Y({b}a3));\nINV {b}3(.A({b}a3),.Y({b}b));\nAND2 {b}4(.A(\\{b}[1] ),.B({b}n0),.Y({b}h));\nAND2 {b}5(.A({b}a3),.B({to_1}),.Y({b}w));\nOR2 {b}6(.A({b}h),.B({b}w),.Y({b}d));\n{bit}DFR \\{b}r1 (.CK(clk),.RESET_B(rn),.D({b}b),.Q(\\{b}[1] ));\n{on}INV {b}8(.A(\\{b}[1] ),.Y({b}n1));\nAND2 {b}9(.A({b}n0),.B({b}n1),.Y({b}s0));\nAND2 {b}10(.A({b}s0),.B({odd}),.Y({b}od));\nOR2 {b}11(.A({b}o3),.B({b}od),.Y({b}on));\nXOR2 {b}7(.A({b}t),.B({b}on),.Y({b}x));\nDFR {b}c(.CK(clk),.RESET_B(rn),.D({b}x),.Q({b}t));\n")
+    };
+    let pair = |p: String, q: String| format!("{rare}{p}{q}XOR2 u(.A(pt),.B(qt),.Y(y));");
+    let low = "1'b0";
+    let plain = |b: &str, to_1: &str, short: bool| bank(b, to_1, short, false, low);
+    let golden = pair(plain("p", low, false), plain("q", &last, false));
+    let verdict = |revised: &str| run(&format!("clk,rn,{}", ins.join(",")), &golden, revised).verdict;
+    assert_eq!(verdict(&pair(plain("p", low, true), plain("q", &last, false))), Verdict::Equal, "p never holds 1");
+    assert_ne!(verdict(&pair(plain("p", low, false), plain("q", &last, true))), Verdict::Equal, "q does, rarely");
+    assert_eq!(verdict(&pair(bank("p", low, true, true, low), plain("q", &last, false))), Verdict::Equal, "a bit kept upside down");
+    assert_ne!(verdict(&pair(bank("p", low, false, true, &last), plain("q", &last, false))), Verdict::Equal, "state 0 is reached, whatever a turned bit says");
+}
+
 /// 🔑 Two codes checked and joined at the end, small when one is walked after the other. Registers
 /// that come first read a partial sum of each in turn, so in the netlist's order the two alternate. Eight sums over 60 bits each, a bit in the sums its number names; the
 /// result is whether either code is wrong.

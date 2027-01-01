@@ -82,6 +82,8 @@ mod compiled;
 #[cfg(feature = "sat")]
 pub mod equal;
 #[cfg(feature = "sat")]
+mod never;
+#[cfg(feature = "sat")]
 mod sat;
 #[cfg(feature = "sat")]
 pub use sat::PAIR_CONFLICTS;
@@ -340,6 +342,7 @@ type Clock = Option<(String, bool)>;
 const CONST: usize = usize::MAX - 1;
 
 /// One design in the sequential model: its cone, the registers in it, and where each gate is.
+#[cfg_attr(feature = "sat", derive(Clone))]
 pub(crate) struct Model {
     side: Side,
     cone: Cone,
@@ -359,6 +362,17 @@ pub(crate) struct Model {
     clock: Vec<Clock>,
     /// The register added to stand for the constant 0 ([`equal`]), if any.
     constant: Option<usize>,
+    /// Values that two registers never hold together, proved ([`never`]).
+    #[cfg(feature = "sat")]
+    never: Vec<never::Never>,
+}
+
+#[cfg(feature = "sat")]
+impl Model {
+    /// [`Model::gate`] again, after gates were added.
+    fn index_gates(&mut self) {
+        self.gate = self.cone.gates.iter().enumerate().map(|(k, g)| (g.out.clone(), k)).collect();
+    }
 }
 
 /// Stage 1: the cone of every register's outputs, with each register's next-state gate.
@@ -417,7 +431,7 @@ fn model_with(d: &Design, side: Side, naming: Naming, extra: &dyn Fn(&str) -> Ve
     let state = cone.regs.iter().map(|r| state_net(r)).collect();
     let undriven = undriven_nets(d, &cone);
     let clock = cone.clock_of.iter().cloned().map(Some).collect();
-    Ok(Model { side, cone, regs, gate, state, unobserved, cut, undriven, clock, constant: None })
+    Ok(Model { side, cone, regs, gate, state, unobserved, cut, undriven, clock, constant: None, #[cfg(feature = "sat")] never: Vec::new() })
 }
 
 /// L8: the nets a cone reads as free inputs that are neither a primary input nor a cut cell's or
